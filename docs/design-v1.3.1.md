@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档编号 | DESIGN-2026-12-05-01（修订稿 v1） |
-| 状态 | 设计评审稿（闸门①，待 PM 过目后送外部审核） |
+| 文档编号 | DESIGN-2026-12-05-01（修订稿 v2） |
+| 状态 | 设计评审稿（闸门①：第一轮审核 RV-2026-12-05-01 修改后复审——3 项 P1 + 3 项 P2 已按意见修订，见 §13 修订记录） |
 | 依据 | feature/file-encryption 实际代码（v1.3.0-beta 已打 tag） |
 | 替代 | 独立验证程序（此前真机验证所用，本地留存、不入库）——其设计文档为独立进程 + 独立端口方案；本稿为 PM 拍板的并入改写，检测环节按拍板删除 |
 | 目标设备 | 红米 AX6 / OpenWrt ARM64 |
@@ -21,7 +21,7 @@ PM 拍板（2026-12-05）改独立程序为**并入 mini-cloud**：页面放在�
 
 1. /admin 管理页新增「远程开机」卡片：1–4 个按钮（每个对应一个 GRUB 启动项），居中排列。
 2. 点击按钮 = 按需写 GRUB 启动配置 + 发送唤醒包。**无开机状态检测、无结果回显**（拍板，见 §3）。
-3. 功能完全独立于网盘功能：配置缺失时对现有功能零影响（卡片不显示、接口 404）。
+3. 功能完全独立于网盘功能：配置缺失时对现有功能零影响（卡片不显示、接口 404）；**不要求用户必须配置支持在线更新的云盘**（P1-1，见 §6.3）。
 
 ---
 
@@ -59,7 +59,7 @@ PM 拍板（2026-12-05）改独立程序为**并入 mini-cloud**：页面放在�
                                    ├─ 渲染：远程开机卡（启用时）
                                    │        1–4 个按钮（居中）
                                    └─ POST /admin/wake（CSRF 校验）
-                                         │
+                                         │（以下三步在动作层互斥锁内串行执行）
                                          ├─ 1. 现读 wake.json 并校验（未启用 → 404）
                                          ├─ 2. 按 name 找菜单（找不到 → 400）
                                          ├─ 3. boot.cfg：内容一致则跳过；
@@ -68,14 +68,14 @@ PM 拍板（2026-12-05）改独立程序为**并入 mini-cloud**：页面放在�
                                          └─ 5. 303 回管理页；不回显结果；全程记日志
 ```
 
-- 程序不参与 GRUB 读取流程，只负责写 `boot.cfg` 一个文件；GRUB 经 nginx 读取该文件的现有方案不动。
+- 程序不参与 GRUB 读取流程，只负责写 `boot_cfg` 一个文件；GRUB 经 nginx 读取该文件的现有方案不动。
 - 只服务一台固定机器；无状态检测、无回显、无历史记录、无定时任务。
 
 ## 5. 配置文件 wake.json
 
 ### 5.1 路径与读取时机
 
-- 路径：**config.json 所在目录 + `wake.json`**（由 `-config` 传入的路径取目录拼接，固定文件名；路由器上即 `/data/mini-cloud/wake.json`）。
+- 路径：**以 `-config` 参数实际传入的文件路径为唯一依据**——`wake.json = dirname(configPath) + "/wake.json"`。按现有部署布局（`-config /data/mini-cloud/config/config.json`），实际路径即 `/data/mini-cloud/config/wake.json`。**不另设固定路径**（P1-2：v1 稿曾误写固定路径，已删）。
 - 每次渲染管理页、每次处理唤醒请求时现读现校验；无缓存、无热加载机制（现读即天然最新）。
 
 ### 5.2 格式
@@ -95,27 +95,34 @@ PM 拍板（2026-12-05）改独立程序为**并入 mini-cloud**：页面放在�
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `mac` | string | 是 | 被唤醒机器 MAC，支持 `AA:BB:CC:DD:EE:FF` 或 `AA-BB-...`（`net.ParseMAC`） |
-| `wol_interface` | string | 是 | 路由器 LAN 接口名（如 `br-lan`），传给 `etherwake -i` |
-| `etherwake_path` | string | 是 | `etherwake` 绝对路径（所在目录不在 PATH 中，不使用 `LookPath`） |
-| `boot_cfg` | string | 是 | GRUB 启动配置文件绝对路径 |
+| `mac` | string | 是 | 被唤醒机器 MAC，支持 `AA:BB:CC:DD:EE:FF` 或 `AA-BB-...`（`net.ParseMAC` 且必须为标准 6 字节 Ethernet MAC，见 §5.3） |
+| `wol_interface` | string | 是 | 路由器 LAN 接口名（如 `br-lan`），传给 `etherwake -i`；格式校验见 §5.3 |
+| `etherwake_path` | string | 是 | `etherwake` **绝对路径**（所在目录不在 PATH 中，不使用 `LookPath`） |
+| `boot_cfg` | string | 是 | GRUB 启动配置片段**绝对路径**；语义见下方专段（P1-3） |
 | `menus` | array | 是 | 按钮列表，1–4 项；`name` = 按钮文字（「启动 <name>」），`id` = GRUB `menuentry` ID |
 
 > 相对独立程序设计：删除 `listen`（无独立端口）、`lease_file`（检测已取消，不再需要 DHCP 租约）。
 
+**boot_cfg 的文件语义（P1-3 明确）**：`boot_cfg` 是一个**专用的、由本功能独占管理的 GRUB 配置片段**，内容只承载一行 `set default="<id>"`，不含其他需要保留的配置；它不是 `/boot/grub/grub.cfg` 之类的完整启动配置文件。程序只覆盖这一个文件，不触碰任何其他 GRUB 文件；GRUB 经 nginx 读取该片段的既有关系保持不变。写入时发现内容不一致即整体替换（§6.2 第 4 步）——正因该文件专属于本功能，整体替换才是安全的。
+
 ### 5.3 校验规则（任一不满足 → 功能不启用，只记日志）
 
 - 文件不存在/不可读/JSON 解析失败；
-- `mac` 无法解析；`wol_interface` 为空；
-- `etherwake_path` 为空、不存在或不可执行；
-- `boot_cfg` 为空，或其所在目录不存在；
+- `mac`：`net.ParseMAC` 解析失败，或**解析结果长度不是 6 字节**（etherwake 目标是标准 Ethernet MAC；2 字节等非标准形式拒绝）；
+- `wol_interface`：为空，或含字母、数字、`.`、`_`、`-` 以外字符，或以 `-` 开头，或长度超过 15（防无效接口名与命令参数歧义）；
+- `etherwake_path` / `boot_cfg`：为空、非绝对路径（`filepath.IsAbs` 拒绝），或（etherwake）不存在/不可执行，或（boot_cfg）所在目录不存在；
 - `menus` 为空或超过 4 项；`name`/`id` 为空；`name` 重复；
-- `id` 含双引号、回车或换行（防破坏 boot.cfg 语法）。
+- `id`：**只允许字母、数字、`.`、`_`、`-`**（严格白名单，与实测 GRUB menuentry ID 风格相符）——从根上杜绝双引号、反斜杠、`$`、空格、回车换行等一切 GRUB 双引号字符串内的特殊字符，保证写入内容语法安全（P2-1）。
 
-### 5.4 启用/隐藏语义
+### 5.4 启用/隐藏语义与读取生命周期（P2-2）
 
-- **启用** = wake.json 通过全部校验 **且** `etherwake_path` 存在且可执行（`etherwake` 存在性每次渲染时 `stat` 复查，开销可忽略）→ 卡片渲染、`POST /admin/wake` 可处理。
-- **不启用**（文件缺失、校验失败、etherwake 缺失）→ 卡片不渲染、`POST /admin/wake` 返回 404；主程序其余功能零影响。启动时记一条日志说明启用与否及原因；运行中状态变化在下次打开管理页时生效，无需重启。
+- **启用** = wake.json 通过全部校验 **且** `etherwake_path` 存在且可执行（存在性每次渲染时 `stat` 复查，开销可忽略）→ 卡片渲染、`POST /admin/wake` 可处理。
+- **不启用**（文件缺失、校验失败、etherwake 缺失）→ 卡片不渲染、`POST /admin/wake` 返回 404；主程序其余功能零影响。
+- 读取职责明确为四条，实现时不得混淆：
+  1. **启动时**读一次，仅用于记录初始启用状态与原因的日志；**结果不缓存为运行时状态**；
+  2. **GET /admin** 每次现读现校验，决定是否显示卡片；
+  3. **POST /admin/wake** 每次重新读取校验，**不信任页面渲染时的旧状态**；
+  4. 无任何长期缓存；运行中状态变化（删/修/放回配置）在下次访问管理页时即生效。
 
 ## 6. Web 接口与交互
 
@@ -135,23 +142,33 @@ PM 拍板（2026-12-05）改独立程序为**并入 mini-cloud**：页面放在�
 ### 6.2 POST /admin/wake 流程
 
 1. 表单解析失败 / CSRF 校验失败 → 沿用现有 `render` 报错页（400，与其余管理表单一致）；
-2. 现读 wake.json 并校验；未启用 → 404；
+2. **重新**现读 wake.json 并校验（不信任渲染时状态）；未启用 → 404；
 3. 按 `name` 查菜单；找不到 → 400；
-4. 读 boot.cfg，`TrimSpace` 后与 `set default="<id>"` 比较：
-   - 一致 → 跳过写入；
-   - 不一致或文件不存在 → 同目录临时文件写入 + `chmod 0644` + `rename` 原子覆盖；
-   - 写失败 → **不发唤醒包**，记日志（保持原验证程序语义：启动项未就绪时不唤醒）；
-5. 执行 `<etherwake_path> -b -i <wol_interface> <mac>`（`exec.Command` 逐参数传递，不经 shell；5 秒超时；不重试）；
-6. **无论成败 303 回管理页，页面不回显任何结果**（拍板 §3-4）；每一步（菜单、写文件与否及结果、etherwake 退出码与 stderr）记日志，供 `logread` 排查。
+4. 以下三步在**动作层互斥锁**内串行执行（P2-3，见 §8）：
+   - 读 boot.cfg，`TrimSpace` 后与 `set default="<id>"` 比较：一致 → 跳过写入；不一致或文件不存在 → 同目录临时文件写入 + `chmod 0644` + `rename` 原子覆盖；写失败 → **不发唤醒包**，记日志（保持原验证程序语义：启动项未就绪时不唤醒）；
+   - 执行 `<etherwake_path> -b -i <wol_interface> <mac>`（`exec.Command` 逐参数传递，不经 shell；5 秒超时；不重试）；
+5. **无论成败 303 回管理页，页面不回显任何结果**（拍板 §3-4）；每一步（菜单、写文件与否及结果、etherwake 退出码与 stderr）记日志，供 `logread` 排查。
 
 > 协议层错误（CSRF 失败、菜单名不存在等）仍按现有管理页风格回显——「不回显」只针对唤醒动作本身的结果。
 
+### 6.3 路由注册与入口可达性（P1-1）
+
+现有代码 `registerAdminRoutes` 以「存在支持在线更新的挂载（hasUpdater）」为总闸——无更新挂载时 /admin 整体不注册。远程开机不得依赖用户先配置某种云盘，注册条件拆分如下：
+
+| 路由 | 注册条件 | 说明 |
+|---|---|---|
+| GET /admin、POST /admin/restart | `hasUpdater` **或**远程开机有效 | 管理页本身与重启入口；两者皆无则保持现状（不注册，/admin 404） |
+| POST /admin/update、POST /admin/oauth/start、POST /admin/oauth/finish | 保持原条件（hasUpdater） | 凭证功能不动 |
+| POST /admin/wake | **始终注册** | 前置 Basic Auth；远程开机未启用时返回 404 |
+
+配套调整——首页「管理」链接显示条件由「hasUpdater 且有异常」扩展为「**hasUpdater 且有异常，或远程开机有效**」：远程开机启用时管理页是正常使用入口（不是出问题才去的地方），无链接则入口不可达。（此条为 P1-1 的自然延伸，待 PM 确认后定稿。）
+
 ## 7. 安全
 
-- **鉴权**：完全继承 /admin 的 Basic Auth + 一次性 CSRF token；不新增任何无鉴权入口；
+- **鉴权**：完全继承 /admin 的 Basic Auth + 一次性 CSRF token；不新增任何无鉴权入口（/admin/wake 同样前置 Basic Auth，见 §6.3）；
 - **POST 而非 GET**：防浏览器预取误触发唤醒；
-- **命令注入**：etherwake 经 `exec.Command` 逐参数传递、不经 shell；MAC 与接口名使用前经配置校验；
-- **boot.cfg 注入**：`id` 双引号/换行校验（§5.3）；
+- **命令注入**：etherwake 经 `exec.Command` 逐参数传递、不经 shell；MAC（6 字节 Ethernet）与接口名（字符集白名单）在配置校验层把关；
+- **boot.cfg 注入**：`id` 严格白名单（§5.3），写入内容只可能是安全字面量；`boot_cfg` 为专用片段（§5.2）；
 - **输出转义**：`name` 经 `html/template` 转义；本功能不向页面回显任何运行时数据；
 - **隐藏即无入口**：未启用时无卡片、无处理逻辑（404）。
 
@@ -159,15 +176,18 @@ PM 拍板（2026-12-05）改独立程序为**并入 mini-cloud**：页面放在�
 
 ```
 internal/wake/          # 新包：远程开机（纯逻辑，不依赖 admin）
-├── config.go           # Load(dir)：定位 wake.json、解析、校验（含 etherwake 存在性检查）
-├── wol.go              # WriteBootCfg（原子写）、SendMagic（etherwake 调用）、Wake(cfg, menu)（组合）
-└── wake_test.go        # 表驱动校验测试 + 临时目录/假 etherwake 脚本测试
+├── config.go           # Load(dir)：定位 wake.json（dirname(configPath)+wake.json）、解析、校验（含 etherwake 存在性检查）
+├── wol.go              # WriteBootCfg（原子写）、SendMagic（etherwake 调用）、Wake(cfg, menu)（组合）；
+│                       #   动作层互斥锁 actionMu：读 boot.cfg → 按需写 → 发 etherwake 串行执行（P2-3）
+└── wake_test.go        # 表驱动校验测试 + 临时目录/假 etherwake 脚本测试 + 并发串行化测试
 internal/admin/admin.go # Handler 增可选注入（与 Restart 同模式）：
                         #   WakeCard func() *wake.Card（nil/未启用 → 不渲染卡片）
                         #   WakeAction func(menu string) error
                         # pageTmpl 增卡片与按钮表单（启用时）
 main.go                 # 装配：config 路径目录 + "wake.json" 构造 Provider；
-                        # 启动时校验一次记日志；路由 /admin/wake 始终注册（未启用 → 404）
+                        # 启动时校验一次仅记日志（不缓存，P2-2）；
+                        # 注册条件按 §6.3 拆分：/admin、/admin/restart → hasUpdater || 远程开机有效；
+                        #   /admin/update、/admin/oauth/* → 原条件；/admin/wake → 始终注册（未启用 → 404）
 ```
 
 - 沿用既有风格：Go 标准库、中文注释、`slog` 日志；
@@ -177,7 +197,7 @@ main.go                 # 装配：config 路径目录 + "wake.json" 构造 Prov
 ## 9. 部署
 
 - **无新增部署物**：二进制、启动脚本、端口、自启全部复用 mini-cloud 现有（并入的目的）；
-- 路由器上新增一个数据文件：`/data/mini-cloud/wake.json`（真实 MAC/菜单 ID 只存在这里，不入库；若暂无此文件，功能静默不启用）；
+- 路由器上新增一个数据文件：`/data/mini-cloud/config/wake.json`（与 config.json 同目录；真实 MAC/菜单 ID 只存在这里，不入库；若暂无此文件，功能静默不启用）；
 - 部署走既有铁律 5 拉取流程，不新增任何开发机登录路由器的步骤。
 
 ## 10. 验收清单（闸门⑤ 真机，占位符口径）
@@ -197,6 +217,7 @@ main.go                 # 装配：config 路径目录 + "wake.json" 构造 Prov
 | W11 | 运行中删除 wake.json / 修复后放回 | 下次打开管理页卡片消失/出现，无需重启 |
 | W12 | 路由器重启 | mini-cloud 正常启动；卡片按配置存在与否显示；boot.cfg 内容保留 |
 | W13 | 二进制体积与运行内存（AX6） | 与 v1.3.0-beta 同口径记录（UPX 后体积增量记 PROGRESS.md） |
+| W14 | （开发机单测覆盖；真机可选）无 CredentialUpdater 挂载时 | 远程开机有效 → /admin 可访问、显示唤醒卡片与重启（无凭证表单）；无效 → /admin 404（与现状一致）；首页「管理」链接随 §6.3 条件显示 |
 
 ## 11. 风险与限制
 
@@ -204,7 +225,7 @@ main.go                 # 装配：config 路径目录 + "wake.json" 构造 Prov
 2. **无结果回显（拍板取舍）**：etherwake 执行失败等硬错误只记日志，页面不提示；排查走 `logread`；
 3. **已开机误点**：唤醒包对已开机机器无副作用；boot.cfg 会被改为所选启动项、下次开机生效——**有意支持**「只设定下次启动项」的用法（机器开着也能配置下次启动哪个系统）；
 4. **菜单 ID 会变化**（重装系统后）：改 wake.json 即可，无需重启（每次渲染现读）；
-5. **并发点击**：boot.cfg 写入为临时文件 + rename 原子替换，最坏情况后写覆盖先写、多一个重复唤醒包，无数据损坏风险。
+5. **并发点击（P2-3）**：整个动作（读 boot.cfg → 按需写 → 发 etherwake）在动作层互斥锁内串行执行，按到达顺序完整执行、互不交错；最坏情况是两次点击连续发出两个唤醒包、启动项以后一次为准——无数据损坏、无中间态。
 
 ## 12. 里程碑
 
@@ -213,3 +234,14 @@ main.go                 # 装配：config 路径目录 + "wake.json" 构造 Prov
 3. **闸门②③④**：代码审核、安全审核、静态检查与单测（`go vet` + `go test -race`）；
 4. **闸门⑤**：AX6 真机验收（按 §10 清单，交叉编译 + UPX）；
 5. 打 tag **v1.3.1-beta**，进入 ≥1 个月观察期；文档同步（README 变更记录、PROGRESS.md 留痕）。
+
+## 13. 修订记录
+
+- **v1（2026-12-05）**：初稿送审。
+- **v2（2026-12-05）**：按第一轮审核（RV-2026-12-05-01，结论「修改后复审」）修订：
+  - **P1-1 路由注册条件**（§6.3 新增）：注册条件拆分——/admin 与 /admin/restart 改为 `hasUpdater || 远程开机有效`；凭证与 OAuth 路由保持原条件；/admin/wake 始终注册（Basic Auth 后未启用 → 404）；首页「管理」链接条件配套扩展（待 PM 确认）。
+  - **P1-2 路径矛盾**（§5.1/§9）：删 v1 稿误写的固定路径；明确 `wake.json = dirname(configPath) + "/wake.json"`，按现有部署布局实际为 `/data/mini-cloud/config/wake.json`。
+  - **P1-3 boot.cfg 语义**（§5.2）：明确 boot_cfg 是专为本功能独占管理的 GRUB 配置片段（只承载一行 `set default`），非完整 grub.cfg；整体替换因此安全；nginx/GRUB 关系不变。
+  - **P2-1 校验补强**（§5.3）：MAC 必须 6 字节；接口名字符集白名单 + 不以 `-` 开头 + 长度 ≤15；`id` 严格白名单（字母数字 `._-`）；etherwake_path 与 boot_cfg 必须绝对路径。
+  - **P2-2 读取生命周期**（§5.4）：启动/渲染/点击/无缓存四条职责明确，启动校验不得缓存为运行时状态。
+  - **P2-3 并发边界**（§6.2/§8/§11）：动作层互斥锁串行化「读 → 写 → 发」三步。
