@@ -161,7 +161,7 @@ PM 拍板（2026-12-05）改独立程序为**并入 mini-cloud**：页面放在�
 | POST /admin/update、POST /admin/oauth/start、POST /admin/oauth/finish | 保持原条件（hasUpdater） | 凭证功能不动 |
 | POST /admin/wake | **始终注册** | 前置 Basic Auth；远程开机未启用时返回 404 |
 
-配套调整——首页「管理」链接显示条件由「hasUpdater 且有异常」扩展为「**hasUpdater 且有异常，或远程开机有效**」：远程开机启用时管理页是正常使用入口（不是出问题才去的地方），无链接则入口不可达。（此条为 P1-1 的自然延伸，待 PM 确认后定稿。）
+配套调整——首页「管理」链接显示条件由「hasUpdater 且有异常」扩展为「**hasUpdater 且有异常，或远程开机有效**」：远程开机启用时管理页是正常使用入口（不是出问题才去的地方），无链接则入口不可达。（此条为 P1-1 的自然延伸，PM 已确认 2026-12-05。）
 
 ## 7. 安全
 
@@ -239,7 +239,7 @@ main.go                 # 装配：config 路径目录 + "wake.json" 构造 Prov
 
 - **v1（2026-12-05）**：初稿送审。
 - **v2（2026-12-05）**：按第一轮审核（RV-2026-12-05-01，结论「修改后复审」）修订：
-  - **P1-1 路由注册条件**（§6.3 新增）：注册条件拆分——/admin 与 /admin/restart 改为 `hasUpdater || 远程开机有效`；凭证与 OAuth 路由保持原条件；/admin/wake 始终注册（Basic Auth 后未启用 → 404）；首页「管理」链接条件配套扩展（待 PM 确认）。
+  - **P1-1 路由注册条件**（§6.3 新增）：注册条件拆分——/admin 与 /admin/restart 改为 `hasUpdater || 远程开机有效`；凭证与 OAuth 路由保持原条件；/admin/wake 始终注册（Basic Auth 后未启用 → 404）；首页「管理」链接条件配套扩展（PM 确认 2026-12-05）。
   - **P1-2 路径矛盾**（§5.1/§9）：删 v1 稿误写的固定路径；明确 `wake.json = dirname(configPath) + "/wake.json"`，按现有部署布局实际为 `/data/mini-cloud/config/wake.json`。
   - **P1-3 boot.cfg 语义**（§5.2）：明确 boot_cfg 是专为本功能独占管理的 GRUB 配置片段（只承载一行 `set default`），非完整 grub.cfg；整体替换因此安全；nginx/GRUB 关系不变。
   - **P2-1 校验补强**（§5.3）：MAC 必须 6 字节；接口名字符集白名单 + 不以 `-` 开头 + 长度 ≤15；`id` 严格白名单（字母数字 `._-`）；etherwake_path 与 boot_cfg 必须绝对路径。
