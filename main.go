@@ -659,6 +659,13 @@ func registerAdminRoutes(mux *http.ServeMux, hasUpdater bool, waker *wake.Waker,
 		if !auth(w, r) {
 			return
 		}
+		// 功能未启用时路由层直接 404（代码审核 P1 处置）：未启用时管理页被门控 404、
+		// 用户拿不到 CSRF，若依赖动作层的 CSRF 前置判断会得到误导性的 400。
+		// 动作层（waker.Wake）仍会重新读取校验，路由层判断不替代动作层复查。
+		if waker == nil || waker.Card() == nil {
+			http.NotFound(w, r)
+			return
+		}
 		h.Wake(w, r)
 	})
 	mux.HandleFunc("GET /admin", func(w http.ResponseWriter, r *http.Request) {

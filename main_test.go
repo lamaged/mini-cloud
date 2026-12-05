@@ -403,6 +403,19 @@ func TestRegisterAdminRoutesGate(t *testing.T) {
 		}
 	})
 
+	t.Run("功能未启用时已认证 POST 404（无 CSRF 也 404）", func(t *testing.T) {
+		// 代码审核 P1 回归：未启用时路由层直接 404，不因缺少 CSRF 误报 400
+		mux := http.NewServeMux()
+		registerAdminRoutes(mux, false, nil, "u", "p", admin.New(nil, nil))
+		req := httptest.NewRequest("POST", "/admin/wake", nil)
+		req.SetBasicAuth("u", "p")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("code = %d，期望 404", rec.Code)
+		}
+	})
+
 	t.Run("管理页关闭时重启路由 404", func(t *testing.T) {
 		mux := http.NewServeMux()
 		registerAdminRoutes(mux, false, nil, "u", "p", admin.New(nil, nil))
