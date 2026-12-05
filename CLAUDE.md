@@ -62,6 +62,7 @@ main.go（Basic Auth、路由、根索引页）
   - `CredentialUpdater` —— 运行时更新凭证（移动 authorization、百度 refresh_token），服务 `/admin` 管理页；main 负责把新凭证持久化回 config.json（原子写 + .bak 备份）。百度（v1.3.0 批 1）：验证用无副作用 token 交换（不得碰客户端内存），最终 refresh_token 经保留键 `__refresh_token` 传递（config 写回与内存提交用同一最终值）；提交随代次 `credential_generation` +1。
 - 中间件链，在 main.go 中为每个挂载构建：`fs.CachedReader`（[internal/fs/cache.go](internal/fs/cache.go)）目录缓存 TTL 30 秒、链接缓存 TTL 10 分钟，容量上限硬性约束（500 个目录 / 1000 个链接，淘汰最久未访问条目），5 分钟一次的清理 goroutine（通过 `Handler.Close()` 停止）；`fs.RetryReader`（[internal/fs/retry.go](internal/fs/retry.go)）最多重试 3 次、间隔 500ms，对包含 "not found"/"no such file"/"does not exist"/"cannot find" 的错误绝不重试。
 - 挂载：`clouds` 配置数组的每一项对应一个挂载，路径为 `/<name>/`。`name` 同时是 URL 前缀，必须唯一；同一驱动类型配置多个实例是常态（如 天翼个人 + 天翼家庭）。根路径 `/` 的索引（HTML 页面 + PROPFIND）在 main.go 中合成，不属于 webdav 包。
+- 辅助功能「远程开机」（v1.3.1，[internal/wake/](internal/wake/)，[docs/design-v1.3.1.md](docs/design-v1.3.1.md)）：并入主程序、接口挂 /admin（POST /admin/wake）——`wake.json` 与 config.json 同目录（按 `-config` 路径取目录拼接）、每次渲染/点击现读现校验；缺失/无效/etherwake 不可用即隐藏（卡片不渲染、动作 404），主功能零影响；无开机检测、无结果回显（PM 拍板）。管理页路由拆分条件（/admin、/admin/restart 门控；update/oauth 保持 hasUpdater；/admin/wake 始终注册）与首页「管理」链接条件见设计稿 §6.3。
 - 云盘路径解析：逐级对照目录列表将路径解析为云盘原生 ID，每个驱动内部有 `path→ID` 内存缓存（见天翼/移动驱动的 `resolveFolderID`）。
 - Vault（规划中，v1.0+）：包装层插在 CachedReader 之上、只拦截配置的 vault 路径（/backup、/Archive），其余路径原样委托 → 302 行为不变。`StartWatcher` 必须传原始驱动；Vault 与 CachedReader 不得实现 TokenManager/HealthReporter/CredentialUpdater。
 

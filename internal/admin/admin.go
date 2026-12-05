@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"mini-cloud/internal/driver"
+	"mini-cloud/internal/wake"
 )
 
 // Mount 管理页展示的挂载信息（由 main 注入）
@@ -65,6 +66,14 @@ type Handler struct {
 
 	// Restart 重启回调（批 2 §6.12，main 注入：原地重启自身；nil = 不显示重启入口）
 	Restart func() error
+
+	// WakeCard 远程开机卡片数据（v1.3.1 §6.1，main 注入 waker.Card；
+	// 每次渲染现取——返回 nil = 功能未启用，不渲染卡片）
+	WakeCard func() *wake.Card
+	// WakeAction 执行唤醒（v1.3.1 §6.2，menu 为按钮对应的菜单 name；
+	// 返回 wake.ErrDisabled → 404、wake.ErrMenuNotFound → 400；
+	// 动作结果（写文件/发包成败）只记日志、返回 nil → 303 回管理页）
+	WakeAction func(menu string) error
 }
 
 // New 创建管理页处理器
@@ -306,7 +315,20 @@ func (h *Handler) render(w http.ResponseWriter, status int, message, errMsg stri
 		Mounts      []formMount
 		Restart     bool
 		RestartCSRF string
+		Wake        bool
+		WakeMenus   []string
+		WakeCSRF    string
 	}{Message: message, Error: errMsg, Restart: h.Restart != nil, RestartCSRF: restartCSRF}
+
+	// 远程开机卡片（v1.3.1 §6.1）：每次渲染现取（WakeCard 现读现校验）；
+	// nil = 未启用，不渲染。卡内多个按钮共用一个一次性 CSRF（点击后 303 回本页换新）。
+	if h.WakeCard != nil {
+		if card := h.WakeCard(); card != nil {
+			data.Wake = true
+			data.WakeMenus = card.Menus
+			data.WakeCSRF = h.newToken()
+		}
+	}
 
 	for i := range h.mounts {
 		m := &h.mounts[i]
@@ -353,6 +375,9 @@ label{display:block;margin:10px 0 4px;font-size:14px;color:#333}
 input[type=password],input[type=text]{width:100%;box-sizing:border-box;padding:8px;border:1px solid #ccc;border-radius:4px;font-size:14px}
 button{margin-top:12px;padding:8px 22px;background:#0366d6;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:14px}
 a{color:#0366d6}
+.wake-btns{display:flex;flex-wrap:wrap;justify-content:center;gap:10px}
+.wake-btn{display:inline-block;margin:0}
+.wake-btn button{margin-top:4px}
 </style></head><body>
 <h1>☁️ mini-cloud 凭证管理</h1>
 {{if .Error}}<p class="err">{{.Error}}</p>{{end}}
@@ -381,6 +406,20 @@ a{color:#0366d6}
 <button type="submit">开始授权（跳转百度登录，粘贴回调网址完成）</button>
 </form>
 {{end}}
+</div>
+{{end}}
+{{if .Wake}}
+<div class="card">
+<h2>远程开机</h2>
+<div class="wake-btns">
+{{range .WakeMenus}}
+<form method="POST" action="/admin/wake" class="wake-btn">
+<input type="hidden" name="csrf" value="{{$.WakeCSRF}}">
+<input type="hidden" name="menu" value="{{.}}">
+<button type="submit">启动 {{.}}</button>
+</form>
+{{end}}
+</div>
 </div>
 {{end}}
 {{if .Restart}}
@@ -445,6 +484,38 @@ a{color:#0366d6}
 <p><a href="/admin">返回管理页</a></p>
 </body></html>
 `))
+
+// Wake 处理远程开机（POST /admin/wake，v1.3.1 §6.2）：
+// CSRF 校验后调用注入的 WakeAction。动作结果（写启动配置/发包成败）只记日志、
+// 不回显（PM 拍板）——成功与动作失败均 303 回管理页；仅协议错误例外：
+// 未启用 → 404、菜单名不存在 → 400。
+func (h *Handler) Wake(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		h.render(w, http.StatusBadRequest, "", "表单解析失败")
+		return
+	}
+	if !h.checkToken(r.PostFormValue("csrf")) {
+		h.render(w, http.StatusBadRequest, "", "安全校验失败，请返回管理页重试")
+		return
+	}
+	if h.WakeAction == nil {
+		http.NotFound(w, r)
+		return
+	}
+	err := h.WakeAction(strings.TrimSpace(r.PostFormValue("menu")))
+	switch {
+	case errors.Is(err, wake.ErrDisabled):
+		http.NotFound(w, r)
+	case errors.Is(err, wake.ErrMenuNotFound):
+		h.render(w, http.StatusBadRequest, "", "未找到该启动项，请返回管理页重新选择")
+	case err != nil:
+		// 兜底：动作层不预期返回其他错误（动作结果只记日志）；如实上报
+		h.render(w, http.StatusInternalServerError, "", fmt.Sprintf("操作失败：%v", err))
+	default:
+		// 无论成败都回管理页（不回显结果，PM 拍板）
+		http.Redirect(w, r, "/admin", http.StatusSeeOther)
+	}
+}
 
 // RestartService 重启服务（POST /admin/restart，批 2 §6.12）：
 // CSRF + 认证后响应「正在重启」页，随后由 Restart 回调原地重启自身（PID 不变）。

@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"mini-cloud/internal/conf"
 	"mini-cloud/internal/driver"
 	"mini-cloud/internal/model"
+	"mini-cloud/internal/wake"
 )
 
 // mkMount 构造测试挂载并写入初始状态
@@ -60,7 +63,7 @@ func TestServeRootPropfindEscapesXML(t *testing.T) {
 func TestServeRootIndexEscapesHTML(t *testing.T) {
 	mounts := []*MountRuntime{mkMount("mobile", "/<script>", statusHealthy)}
 	rec := httptest.NewRecorder()
-	serveRootIndex(rec, mounts, true)
+	serveRootIndex(rec, mounts, true, nil)
 
 	body := rec.Body.String()
 	if strings.Contains(body, "/<script>") {
@@ -82,7 +85,7 @@ func TestServeRootIndexAdminLinkOnProblem(t *testing.T) {
 		mkMount("baidu", "/baidu", statusUnavailable),
 	}
 	rec := httptest.NewRecorder()
-	serveRootIndex(rec, mounts, true)
+	serveRootIndex(rec, mounts, true, nil)
 	if !strings.Contains(rec.Body.String(), `href="/admin"`) {
 		t.Errorf("admin link missing when a mount has problem: %s", rec.Body.String())
 	}
@@ -91,7 +94,7 @@ func TestServeRootIndexAdminLinkOnProblem(t *testing.T) {
 func TestServeRootIndexNoAdminLink(t *testing.T) {
 	mounts := []*MountRuntime{mkMount("mobile", "/mobile", statusUnavailable)}
 	rec := httptest.NewRecorder()
-	serveRootIndex(rec, mounts, false)
+	serveRootIndex(rec, mounts, false, nil)
 
 	if strings.Contains(rec.Body.String(), "/admin") {
 		t.Error("admin link should be absent when hasAdmin=false")
@@ -106,7 +109,7 @@ func TestServeRootIndexColors(t *testing.T) {
 		mkMount("baidu", "/baidu", statusUnavailable),
 	}
 	rec := httptest.NewRecorder()
-	serveRootIndex(rec, mounts, true)
+	serveRootIndex(rec, mounts, true, nil)
 
 	body := rec.Body.String()
 	for _, want := range []string{`class="name ok"`, `class="name warning"`, `class="name error"`} {
@@ -212,7 +215,7 @@ func TestAllDriversFailedStillServesDiagnostic(t *testing.T) {
 		mkMount("mobile", "/移动云盘", statusUnavailable),
 	}
 	rec := httptest.NewRecorder()
-	serveRootIndex(rec, mounts, true)
+	serveRootIndex(rec, mounts, true, nil)
 	body := rec.Body.String()
 	if !strings.Contains(body, "已配置 2 个云盘") {
 		t.Errorf("diagnostic page should show configured mounts, got: %s", body)
@@ -358,26 +361,66 @@ func TestSynthesizeExpiryBoundary(t *testing.T) {
 	}
 }
 
-// TestRegisterAdminRoutesGate 复核补充建议：无在线更新能力的部署不得注册 /admin（404）；
-// 有更新能力时注册（未认证 401）。首页链接条件已由 TestServeRootIndexNoAdminLink 覆盖。
+// TestRegisterAdminRoutesGate v1.3.1 §6.3 拆分条件：
+// 管理页/重启 = hasUpdater 或远程开机有效（否则 404）；凭证路由保持 hasUpdater；
+// /admin/wake 始终注册（未认证 401）。首页链接条件由 TestServeRootIndexWakeLink 覆盖。
 func TestRegisterAdminRoutesGate(t *testing.T) {
-	noAuth := func(mux *http.ServeMux) *httptest.ResponseRecorder {
+	get := func(mux *http.ServeMux, method, path string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest("GET", "/admin", nil))
+		mux.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
 		return rec
 	}
 
-	muxNone := http.NewServeMux()
-	registerAdminRoutes(muxNone, false, "u", "p", admin.New(nil, nil))
-	if rec := noAuth(muxNone); rec.Code != http.StatusNotFound {
-		t.Errorf("无更新能力时 /admin 应 404，got %d", rec.Code)
-	}
+	t.Run("无更新能力且无远程开机时 /admin 404", func(t *testing.T) {
+		mux := http.NewServeMux()
+		registerAdminRoutes(mux, false, nil, "u", "p", admin.New(nil, nil))
+		if rec := get(mux, "GET", "/admin"); rec.Code != http.StatusNotFound {
+			t.Errorf("code = %d，期望 404", rec.Code)
+		}
+	})
 
-	muxYes := http.NewServeMux()
-	registerAdminRoutes(muxYes, true, "u", "p", admin.New(nil, nil))
-	if rec := noAuth(muxYes); rec.Code != http.StatusUnauthorized {
-		t.Errorf("有更新能力时 /admin 应注册（未认证 401），got %d", rec.Code)
-	}
+	t.Run("有更新能力时 /admin 注册（未认证 401）", func(t *testing.T) {
+		mux := http.NewServeMux()
+		registerAdminRoutes(mux, true, nil, "u", "p", admin.New(nil, nil))
+		if rec := get(mux, "GET", "/admin"); rec.Code != http.StatusUnauthorized {
+			t.Errorf("code = %d，期望 401", rec.Code)
+		}
+	})
+
+	t.Run("仅远程开机有效时 /admin 开放（未认证 401）", func(t *testing.T) {
+		mux := http.NewServeMux()
+		registerAdminRoutes(mux, false, mkWakeEnabled(t), "u", "p", admin.New(nil, nil))
+		if rec := get(mux, "GET", "/admin"); rec.Code != http.StatusUnauthorized {
+			t.Errorf("code = %d，期望 401", rec.Code)
+		}
+	})
+
+	t.Run("wake 路由始终注册（未认证 401）", func(t *testing.T) {
+		mux := http.NewServeMux()
+		registerAdminRoutes(mux, false, nil, "u", "p", admin.New(nil, nil))
+		if rec := get(mux, "POST", "/admin/wake"); rec.Code != http.StatusUnauthorized {
+			t.Errorf("code = %d，期望 401（未注册会 404）", rec.Code)
+		}
+	})
+
+	t.Run("管理页关闭时重启路由 404", func(t *testing.T) {
+		mux := http.NewServeMux()
+		registerAdminRoutes(mux, false, nil, "u", "p", admin.New(nil, nil))
+		if rec := get(mux, "POST", "/admin/restart"); rec.Code != http.StatusNotFound {
+			t.Errorf("code = %d，期望 404", rec.Code)
+		}
+	})
+
+	t.Run("凭证路由无更新能力不注册（404）", func(t *testing.T) {
+		mux := http.NewServeMux()
+		registerAdminRoutes(mux, false, nil, "u", "p", admin.New(nil, nil))
+		if rec := get(mux, "POST", "/admin/update"); rec.Code != http.StatusNotFound {
+			t.Errorf("code = %d，期望 404", rec.Code)
+		}
+		if rec := get(mux, "POST", "/admin/oauth/start"); rec.Code != http.StatusNotFound {
+			t.Errorf("code = %d，期望 404", rec.Code)
+		}
+	})
 }
 
 // TestProbeErrorClassifiedNoSecret 安全审核 RV-2026-11-24-06：
@@ -455,5 +498,36 @@ func TestRefreshSnapshotAfterCommit(t *testing.T) {
 	bad.refreshSnapshotFromFacts()
 	if st, _ := bad.snapshot(); st != statusUnavailable {
 		t.Errorf("Init 失败的挂载重算后仍应红, got %q", st)
+	}
+}
+
+// mkWakeEnabled 构造「远程开机有效」的 waker（临时目录 + 合法 wake.json + 假 etherwake）
+func mkWakeEnabled(t *testing.T) *wake.Waker {
+	t.Helper()
+	dir := t.TempDir()
+	ew := filepath.Join(dir, "etherwake")
+	if err := os.WriteFile(ew, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bootDir := filepath.Join(dir, "grub")
+	if err := os.MkdirAll(bootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fmt.Sprintf(`{"mac":"AA:BB:CC:DD:EE:FF","wol_interface":"br-lan",`+
+		`"etherwake_path":%q,"boot_cfg":%q,`+
+		`"menus":[{"name":"Ubuntu","id":"ubuntu"}]}`, ew, filepath.Join(bootDir, "boot.cfg"))
+	if err := os.WriteFile(filepath.Join(dir, wake.ConfigFileName), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return wake.NewWaker(dir)
+}
+
+// TestServeRootIndexWakeLink 首页「管理」链接条件扩展（P1-1，PM 确认 2026-12-05）：
+// 挂载全正常且无更新能力时，远程开机有效也显示管理链接
+func TestServeRootIndexWakeLink(t *testing.T) {
+	rec := httptest.NewRecorder()
+	serveRootIndex(rec, []*MountRuntime{mkMount("天翼云盘", "/天翼云盘", statusHealthy)}, false, mkWakeEnabled(t))
+	if !strings.Contains(rec.Body.String(), `href="/admin"`) {
+		t.Errorf("远程开机有效时首页应显示管理链接")
 	}
 }

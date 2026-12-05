@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	rtdebug "runtime/debug"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"mini-cloud/drivers/tianyi"
 	"mini-cloud/internal/admin"
 	"mini-cloud/internal/auth"
+	"mini-cloud/internal/wake"
 	"mini-cloud/internal/conf"
 	"mini-cloud/internal/driver"
 	"mini-cloud/internal/fs"
@@ -388,11 +390,20 @@ func main() {
 		}, nil
 	})
 
+	// 远程开机辅助功能（v1.3.1 §8）：wake.json 与 config.json 同目录（按 -config 实际路径取目录）。
+	// 启动时现读一次仅记初始启用状态日志（P2-2：不缓存为运行时状态）；
+	// 卡片显隐与动作执行每次现读现校验。
+	waker := wake.NewWaker(filepath.Dir(*configPath))
+	waker.Card()
+	adminHandler.WakeCard = waker.Card
+	adminHandler.WakeAction = waker.Wake
+
 	// HTTP 路由
 	mux := http.NewServeMux()
 
-	// 管理页（仅当存在支持在线更新的挂载时注册——状态卡不是注册理由，审核 P2）
-	registerAdminRoutes(mux, hasUpdater, serverUser, serverPass, adminHandler)
+	// 管理页（v1.3.1 §6.3 拆分条件：管理页/重启 = hasUpdater 或远程开机有效；
+	// 凭证与 OAuth 路由保持 hasUpdater 条件；/admin/wake 始终注册）
+	registerAdminRoutes(mux, hasUpdater, waker, serverUser, serverPass, adminHandler)
 
 	// 根路径：GET 返回导航页，WebDAV 方法返回索引
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -415,7 +426,7 @@ func main() {
 		}
 		// GET → 浏览器导航页（状态表 = 全部配置挂载）
 		if r.Method == "GET" || r.Method == "HEAD" {
-			serveRootIndex(w, mounts, hasUpdater)
+			serveRootIndex(w, mounts, hasUpdater, waker)
 			return
 		}
 		// PROPFIND → 返回云盘列表（兼容 WebDAV 客户端）
@@ -621,50 +632,74 @@ func createDriver(cc *conf.CloudConfig) (driver.Driver, error) {
 // 认证
 // ============================================================
 
-// registerAdminRoutes 注册管理页路由——仅当存在支持在线更新的挂载（hasUpdater）时；
-// 无更新能力时不注册（/admin 返回 404），首页「管理」链接同条件（审核 P2 + 复核补充测试）。
-func registerAdminRoutes(mux *http.ServeMux, hasUpdater bool, serverUser, serverPass string, h *admin.Handler) {
-	if !hasUpdater {
-		return
-	}
-	mux.HandleFunc("GET /admin", func(w http.ResponseWriter, r *http.Request) {
+// registerAdminRoutes 注册管理页路由（v1.3.1 §6.3 拆分条件）：
+// - POST /admin/wake：始终注册（Basic Auth 前置；功能未启用时动作层返回 404）；
+// - GET /admin、POST /admin/restart：路由常注册 + 处理器门控——hasUpdater 或
+//   远程开机有效（现读现校验）才开放，否则 404。与「条件注册」对外行为一致，
+//   且运行中新增 wake.json 后管理页即时可用（W11 语义，无需重启）；
+// - POST /admin/update、POST /admin/oauth/*：保持 hasUpdater 条件（凭证功能不动）。
+func registerAdminRoutes(mux *http.ServeMux, hasUpdater bool, waker *wake.Waker, serverUser, serverPass string, h *admin.Handler) {
+	auth := func(w http.ResponseWriter, r *http.Request) bool {
 		if !checkAuth(r, serverUser, serverPass) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="mini-cloud"`)
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return false
+		}
+		return true
+	}
+	// 管理页开放条件（P1-1）：有在线更新挂载，或远程开机有效
+	adminOpen := func() bool {
+		if hasUpdater {
+			return true
+		}
+		return waker != nil && waker.Card() != nil
+	}
+
+	mux.HandleFunc("POST /admin/wake", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		h.Wake(w, r)
+	})
+	mux.HandleFunc("GET /admin", func(w http.ResponseWriter, r *http.Request) {
+		// 门控在认证之前：关闭状态下对外与「未注册」一致（404，不暴露管理页存在）
+		if !adminOpen() {
+			http.NotFound(w, r)
+			return
+		}
+		if !auth(w, r) {
 			return
 		}
 		h.Page(w, r)
 	})
-	mux.HandleFunc("POST /admin/update", func(w http.ResponseWriter, r *http.Request) {
-		if !checkAuth(r, serverUser, serverPass) {
-			w.Header().Set("WWW-Authenticate", `Basic realm="mini-cloud"`)
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-		h.Update(w, r)
-	})
-	// 一键授权（批 2 §6.4）：仅当存在 OAuthAuthorizer 挂载时注册
-	mux.HandleFunc("POST /admin/oauth/start", func(w http.ResponseWriter, r *http.Request) {
-		if !checkAuth(r, serverUser, serverPass) {
-			w.Header().Set("WWW-Authenticate", `Basic realm="mini-cloud"`)
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-		h.OAuthStart(w, r)
-	})
-	mux.HandleFunc("POST /admin/oauth/finish", func(w http.ResponseWriter, r *http.Request) {
-		if !checkAuth(r, serverUser, serverPass) {
-			w.Header().Set("WWW-Authenticate", `Basic realm="mini-cloud"`)
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-		h.OAuthFinish(w, r)
-	})
-	// 重启服务（批 2 §6.12）
+	if hasUpdater {
+		mux.HandleFunc("POST /admin/update", func(w http.ResponseWriter, r *http.Request) {
+			if !auth(w, r) {
+				return
+			}
+			h.Update(w, r)
+		})
+		// 一键授权（批 2 §6.4）：仅当存在 OAuthAuthorizer 挂载时注册
+		mux.HandleFunc("POST /admin/oauth/start", func(w http.ResponseWriter, r *http.Request) {
+			if !auth(w, r) {
+				return
+			}
+			h.OAuthStart(w, r)
+		})
+		mux.HandleFunc("POST /admin/oauth/finish", func(w http.ResponseWriter, r *http.Request) {
+			if !auth(w, r) {
+				return
+			}
+			h.OAuthFinish(w, r)
+		})
+	}
+	// 重启服务（批 2 §6.12）：门控同 /admin（关闭 = 404，认证前判定）
 	mux.HandleFunc("POST /admin/restart", func(w http.ResponseWriter, r *http.Request) {
-		if !checkAuth(r, serverUser, serverPass) {
-			w.Header().Set("WWW-Authenticate", `Basic realm="mini-cloud"`)
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		if !adminOpen() {
+			http.NotFound(w, r)
+			return
+		}
+		if !auth(w, r) {
 			return
 		}
 		h.RestartService(w, r)
@@ -746,7 +781,7 @@ func xmlText(s string) string {
 	return b.String()
 }
 
-func serveRootIndex(w http.ResponseWriter, mounts []*MountRuntime, hasAdmin bool) {
+func serveRootIndex(w http.ResponseWriter, mounts []*MountRuntime, hasAdmin bool, waker *wake.Waker) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprintf(w, `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Mini Cloud WebDAV</title>
@@ -794,8 +829,11 @@ h1{font-size:22px;border-bottom:2px solid #0366d6;padding-bottom:10px}
 </a>`, html.EscapeString(href), color, html.EscapeString(label))
 	}
 
-	// PM 拍板 2026-11-24：全部正常时首页不显示「管理」链接，只有出问题时才显示
-	if hasAdmin && hasProblem {
+	// PM 拍板 2026-11-24：全部正常时首页不显示「管理」链接，只有出问题时才显示。
+	// v1.3.1 扩展（P1-1，PM 确认 2026-12-05）：远程开机有效时管理页是正常使用入口，
+	// 同样显示（现读现校验，与卡片显隐一致）。
+	wakeOpen := waker != nil && waker.Card() != nil
+	if (hasAdmin && hasProblem) || wakeOpen {
 		fmt.Fprint(w, `<p><a class="admin" href="/admin">管理</a></p>`)
 	}
 

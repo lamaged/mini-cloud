@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"regexp"
 	"context"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"mini-cloud/internal/driver"
+	"mini-cloud/internal/wake"
 )
 
 // fakeUpdater 记录调用顺序的假凭证更新器
@@ -574,4 +576,144 @@ func TestRestartButtonRendered(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "/admin/restart") {
 		t.Errorf("Restart 注入后管理页应含重启按钮: %s", rec.Body.String())
 	}
+}
+
+// ---- 远程开机（v1.3.1） ----
+
+// wakeCSRFToken 从渲染的管理页 HTML 中提取唤醒表单的一次性 CSRF
+func wakeCSRFToken(t *testing.T, html string) string {
+	t.Helper()
+	re := regexp.MustCompile(`action="/admin/wake"[\s\S]*?name="csrf" value="([0-9a-f]+)"`)
+	m := re.FindStringSubmatch(html)
+	if m == nil {
+		t.Fatalf("页面中未找到唤醒表单 CSRF:\n%s", html)
+	}
+	return m[1]
+}
+
+func wakePost(h *Handler, csrf, menu string) *httptest.ResponseRecorder {
+	form := url.Values{"csrf": {csrf}, "menu": {menu}}
+	req := httptest.NewRequest("POST", "/admin/wake", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.Wake(rec, req)
+	return rec
+}
+
+// TestWakeCardRender 卡片渲染：启用显示、未启用/未注入不显示；菜单名 HTML 转义
+func TestWakeCardRender(t *testing.T) {
+	newH := func(card *wake.Card) *Handler {
+		h := New(nil, nil)
+		h.WakeCard = func() *wake.Card { return card }
+		return h
+	}
+
+	t.Run("未注入不渲染", func(t *testing.T) {
+		h := New(nil, nil)
+		rec := httptest.NewRecorder()
+		h.Page(rec, httptest.NewRequest("GET", "/admin", nil))
+		if strings.Contains(rec.Body.String(), "远程开机") {
+			t.Errorf("未注入 WakeCard 时不应渲染远程开机卡片")
+		}
+	})
+
+	t.Run("未启用不渲染", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		newH(nil).Page(rec, httptest.NewRequest("GET", "/admin", nil))
+		if strings.Contains(rec.Body.String(), "远程开机") {
+			t.Errorf("WakeCard 返回 nil 时不应渲染远程开机卡片")
+		}
+	})
+
+	t.Run("启用渲染按钮居中表单", func(t *testing.T) {
+		h := newH(&wake.Card{Menus: []string{"Ubuntu", "Windows"}})
+		rec := httptest.NewRecorder()
+		h.Page(rec, httptest.NewRequest("GET", "/admin", nil))
+		body := rec.Body.String()
+		if !strings.Contains(body, "<h2>远程开机</h2>") {
+			t.Errorf("缺少卡片标题")
+		}
+		if !strings.Contains(body, ">启动 Ubuntu<") || !strings.Contains(body, ">启动 Windows<") {
+			t.Errorf("缺少菜单按钮")
+		}
+		if !strings.Contains(body, "justify-content:center") {
+			t.Errorf("按钮未居中")
+		}
+		if wakeCSRFToken(t, body) == "" {
+			t.Errorf("缺少唤醒表单 CSRF")
+		}
+	})
+
+	t.Run("菜单名转义", func(t *testing.T) {
+		h := newH(&wake.Card{Menus: []string{`A<script>alert(1)</script>B`}})
+		rec := httptest.NewRecorder()
+		h.Page(rec, httptest.NewRequest("GET", "/admin", nil))
+		body := rec.Body.String()
+		if strings.Contains(body, "<script>alert(1)") {
+			t.Errorf("菜单名未转义")
+		}
+	})
+}
+
+// TestWakeEndpoint 端点协议行为（v1.3.1 §6.2/§6.3）
+func TestWakeEndpoint(t *testing.T) {
+	newH := func(action func(string) error) *Handler {
+		h := New(nil, nil)
+		h.WakeCard = func() *wake.Card { return &wake.Card{Menus: []string{"Ubuntu"}} }
+		h.WakeAction = action
+		return h
+	}
+
+	t.Run("CSRF 缺失或错误 400", func(t *testing.T) {
+		h := newH(func(string) error { t.Error("CSRF 失败时不应执行动作"); return nil })
+		rec := wakePost(h, "bad-token", "Ubuntu")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("code = %d，期望 400", rec.Code)
+		}
+	})
+
+	t.Run("动作未注入 404", func(t *testing.T) {
+		h := New(nil, nil)
+		rec := wakePost(h, h.newToken(), "Ubuntu") // 有效 CSRF 才能走到动作层判断
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("code = %d，期望 404", rec.Code)
+		}
+	})
+
+	t.Run("未启用 404", func(t *testing.T) {
+		h := newH(func(string) error { return wake.ErrDisabled })
+		rec := httptest.NewRecorder()
+		h.Page(rec, httptest.NewRequest("GET", "/admin", nil))
+		rec = wakePost(h, wakeCSRFToken(t, rec.Body.String()), "Ubuntu")
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("code = %d，期望 404", rec.Code)
+		}
+	})
+
+	t.Run("菜单不存在 400", func(t *testing.T) {
+		h := newH(func(string) error { return wake.ErrMenuNotFound })
+		rec := httptest.NewRecorder()
+		h.Page(rec, httptest.NewRequest("GET", "/admin", nil))
+		rec = wakePost(h, wakeCSRFToken(t, rec.Body.String()), "Ubuntu")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("code = %d，期望 400", rec.Code)
+		}
+	})
+
+	t.Run("动作成功 303 回管理页", func(t *testing.T) {
+		called := ""
+		h := newH(func(m string) error { called = m; return nil })
+		rec := httptest.NewRecorder()
+		h.Page(rec, httptest.NewRequest("GET", "/admin", nil))
+		rec = wakePost(h, wakeCSRFToken(t, rec.Body.String()), "Ubuntu")
+		if rec.Code != http.StatusSeeOther {
+			t.Errorf("code = %d，期望 303", rec.Code)
+		}
+		if loc := rec.Header().Get("Location"); loc != "/admin" {
+			t.Errorf("Location = %q", loc)
+		}
+		if called != "Ubuntu" {
+			t.Errorf("动作收到 menu=%q", called)
+		}
+	})
 }
