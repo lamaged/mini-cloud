@@ -292,10 +292,13 @@ func parsePosixTZ(s string) *time.Location {
 	hh, _ := strconv.Atoi(s[hStart:i])
 	mm := 0
 	if i < len(s) {
-		if s[i] != ':' || i+3 > len(s) || i+3 != len(s) {
-			return nil // 含夏令时规则/秒级精度等复杂形式：不解析
+		// 分钟字段必须恰好为两个 ASCII 数字（审核 P2：CST-8:ab、CST-8:+1 等
+		// 非法值必须拒绝、保持 UTC，不得静默解释成另一个有效时区）
+		if s[i] != ':' || i+3 != len(s) ||
+			s[i+1] < '0' || s[i+1] > '9' || s[i+2] < '0' || s[i+2] > '9' {
+			return nil // 含夏令时规则/秒级精度/非数字分钟等复杂形式：不解析
 		}
-		mm, _ = strconv.Atoi(s[i+1 : i+3])
+		mm = int(s[i+1]-'0')*10 + int(s[i+2]-'0')
 		if mm >= 60 {
 			return nil
 		}

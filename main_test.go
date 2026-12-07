@@ -561,6 +561,8 @@ func TestParsePosixTZ(t *testing.T) {
 		{s: "CST8", fail: true},     // 缺符号
 		{s: "-8", fail: true},       // 缺名称
 		{s: "CST-8:60", fail: true}, // 分钟越界
+		{s: "CST-8:ab", fail: true}, // 分钟非数字（审核 P2：拒绝，不得当 CST-8）
+		{s: "CST-8:+1", fail: true}, // 分钟非数字（审核 P2）
 		{s: "CST-8:30:15", fail: true},
 		{s: "EST5EDT,M3.2.0,M11.1.0", fail: true}, // 含夏令时规则：不解析，保持 UTC
 		{s: "Asia/Shanghai", fail: true},          // IANA 名（由 LoadLocation 处理）
