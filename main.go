@@ -231,9 +231,9 @@ func (m *MountRuntime) checkInfo() (lastCheckAt, lastSuccessAt time.Time) {
 }
 
 // initLocalTZ 应用设备本地时区（PM 反馈 2026-12-07）：OpenWrt 服务的进程环境通常
-// 不含 TZ 变量（设备时区只写在 /etc/TZ 或 /tmp/TZ 文件里，POSIX 格式，如
-// CST-8 = UTC+8），导致日志与管理页「最近检查」时间显示为 UTC。在程序最早期
-// 读入并设置 time.Local（必须在任何时间显示之前——time.Local 一经解析不再变化）。
+// 不含 TZ 变量，设备时区只写在 /etc/TZ、/tmp/TZ 文件或 uci 配置文本
+// /etc/config/system 里（POSIX 格式，如 CST-8 = UTC+8），导致日志与管理页
+// 「最近检查」时间显示为 UTC。在程序最早期读入并设置 time.Local。
 // 返回实际采用的时区串与是否生效（未找到/无法解析时保持 UTC 默认，不算错误）。
 func initLocalTZ() (tz string, applied bool) {
 	try := func(s string) bool {
@@ -260,7 +260,37 @@ func initLocalTZ() (tz string, applied bool) {
 			return tz, true
 		}
 	}
+	// OpenWrt 18.06 常见形态：没有 TZ 文件，时区只写在 uci 配置文本 /etc/config/system 里
+	//（option timezone 'CST-8'）——读取并尝试（不依赖 uci 命令，纯文本解析）
+	if b, err := os.ReadFile("/etc/config/system"); err == nil {
+		if t := parseOpenWrtTimezone(string(b)); try(t) {
+			return tz, true
+		}
+	}
 	return "", false
+}
+
+// parseOpenWrtTimezone 从 /etc/config/system 文本中提取 timezone 选项值（单/双引号均可）
+func parseOpenWrtTimezone(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		rest, ok := strings.CutPrefix(line, "option timezone")
+		if !ok {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		if v, ok := strings.CutPrefix(rest, "'"); ok {
+			if i := strings.Index(v, "'"); i >= 0 {
+				return v[:i]
+			}
+		}
+		if v, ok := strings.CutPrefix(rest, `"`); ok {
+			if i := strings.Index(v, `"`); i >= 0 {
+				return v[:i]
+			}
+		}
+	}
+	return ""
 }
 
 // parsePosixTZ 解析无夏令时规则的 POSIX TZ 串（形如 CST-8、UTC+5:30；
@@ -327,7 +357,7 @@ func main() {
 	if tzApplied {
 		slog.Info("已应用设备本地时区", "tz", tz, "offset", time.Now().Format("-07:00"))
 	} else if os.Getenv("TZ") == "" {
-		slog.Warn("未检测到设备时区（/etc/TZ、/tmp/TZ 均无有效值），时间显示保持 UTC")
+		slog.Warn("未检测到设备时区（TZ 环境变量、/etc/TZ、/tmp/TZ、/etc/config/system 均无有效值），时间显示保持 UTC")
 	}
 
 	// D（RV-2026-11-18-01/02 + 外部审核 #4 修正 2026-11-20）：内存软上限——堆接近
