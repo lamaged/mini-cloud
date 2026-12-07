@@ -73,7 +73,7 @@ main.go（Basic Auth、路由、根索引页）
 各驱动刷新策略因设计而异（见 README「设计决策」）：
 
 - **天翼**：被动刷新 —— 仅当 API 返回 session 过期错误时才刷新；重试上限 1 次，防止无限递归。
-- **移动**：无自动续期 —— RCS token 约 30 天硬过期。过期后驱动返回空目录 + `HealthWarning`，提示用户更新配置中的 `authorization`（v0.10.0 起改为网页直接更新，免 SSH）。
+- **移动**：启动期自动刷新（剩余有效期 <15 天时）+ 401 被动刷新——RCS token 滚动续期；刷新结果只写 `state` 缓存、**不回写 config**（config 是用户手动更新的入口真值源；启动时 config 与缓存按过期时间取较新者）；刷新失败或过期后驱动返回空目录 + 健康事实（红/黄），提示用户更新配置中的 `authorization`（v0.10.0 起改为网页直接更新，免 SSH）。
 - **百度**：主动（5 分钟后台维护）+ 被动 —— 401 回调刷新 OAuth2 access token。
 
 运行时安全网：每个驱动的 API `Client` 都有 `SetAuthRefreshCallback` 401 处理器。它**必须在 `Init()` 中、任何 early return 之前注册** —— 提交 5ab1f9d 修复过回调注册顺序导致的运行时 401 无法自救 bug。

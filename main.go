@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	rtdebug "runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -229,7 +230,87 @@ func (m *MountRuntime) checkInfo() (lastCheckAt, lastSuccessAt time.Time) {
 	return m.lastCheckAt, m.lastSuccessAt
 }
 
+// initLocalTZ 应用设备本地时区（PM 反馈 2026-12-07）：OpenWrt 服务的进程环境通常
+// 不含 TZ 变量（设备时区只写在 /etc/TZ 或 /tmp/TZ 文件里，POSIX 格式，如
+// CST-8 = UTC+8），导致日志与管理页「最近检查」时间显示为 UTC。在程序最早期
+// 读入并设置 time.Local（必须在任何时间显示之前——time.Local 一经解析不再变化）。
+// 返回实际采用的时区串与是否生效（未找到/无法解析时保持 UTC 默认，不算错误）。
+func initLocalTZ() (tz string, applied bool) {
+	try := func(s string) bool {
+		if s == "" || len(s) > 64 {
+			return false
+		}
+		if loc, err := time.LoadLocation(s); err == nil { // IANA 名（如 Asia/Shanghai）
+			time.Local = loc
+			tz = s
+			return true
+		}
+		if loc := parsePosixTZ(s); loc != nil { // POSIX 串（如 CST-8；Go 的 TZ 解析不识别）
+			time.Local = loc
+			tz = s
+			return true
+		}
+		return false
+	}
+	if try(os.Getenv("TZ")) {
+		return tz, true
+	}
+	for _, p := range []string{"/etc/TZ", "/tmp/TZ"} {
+		if b, err := os.ReadFile(p); err == nil && try(strings.TrimSpace(string(b))) {
+			return tz, true
+		}
+	}
+	return "", false
+}
+
+// parsePosixTZ 解析无夏令时规则的 POSIX TZ 串（形如 CST-8、UTC+5:30；
+// POSIX 符号与 UTC 偏移方向相反：CST-8 = UTC+8）。含夏令时规则等复杂形式
+// 或解析失败返回 nil（保持 UTC 默认）。
+func parsePosixTZ(s string) *time.Location {
+	i := 0
+	for ; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
+			break
+		}
+	}
+	if i < 3 || i == len(s) || (s[i] != '+' && s[i] != '-') {
+		return nil
+	}
+	sign := 1
+	if s[i] == '-' {
+		sign = -1
+	}
+	i++
+	hStart := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == hStart || i-hStart > 2 {
+		return nil
+	}
+	hh, _ := strconv.Atoi(s[hStart:i])
+	mm := 0
+	if i < len(s) {
+		if s[i] != ':' || i+3 > len(s) || i+3 != len(s) {
+			return nil // 含夏令时规则/秒级精度等复杂形式：不解析
+		}
+		mm, _ = strconv.Atoi(s[i+1 : i+3])
+		if mm >= 60 {
+			return nil
+		}
+	}
+	if hh > 24 || hh*3600+mm*60 > 24*3600 {
+		return nil
+	}
+	off := -sign * (hh*3600 + mm*60) // POSIX 符号与 UTC 偏移方向相反
+	return time.FixedZone(s, off)
+}
+
 func main() {
+	// 设备时区必须在最早期应用（先于一切时间显示；日志级别设置后补记生效情况）
+	tz, tzApplied := initLocalTZ()
+
 	configPath := flag.String("config", "config.json", "配置文件路径")
 	debug := flag.Bool("debug", false, "启用调试日志（含请求追踪）")
 	quiet := flag.Bool("quiet", false, "静默模式（仅警告和错误日志）")
@@ -243,6 +324,11 @@ func main() {
 		logLevel = slog.LevelInfo
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel})))
+	if tzApplied {
+		slog.Info("已应用设备本地时区", "tz", tz, "offset", time.Now().Format("-07:00"))
+	} else if os.Getenv("TZ") == "" {
+		slog.Warn("未检测到设备时区（/etc/TZ、/tmp/TZ 均无有效值），时间显示保持 UTC")
+	}
 
 	// D（RV-2026-11-18-01/02 + 外部审核 #4 修正 2026-11-20）：内存软上限——堆接近
 	// 64 MiB 时 GC 提前介入，防止低内存路由器上堆失控触发内核 OOM（PM 原则①）。

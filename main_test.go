@@ -544,3 +544,43 @@ func TestServeRootIndexWakeLink(t *testing.T) {
 		t.Errorf("远程开机有效时首页应显示管理链接")
 	}
 }
+
+// TestParsePosixTZ 设备时区串解析（问题一，PM 反馈 2026-12-07）：
+// POSIX 符号与 UTC 偏移方向相反（CST-8 = UTC+8）
+func TestParsePosixTZ(t *testing.T) {
+	cases := []struct {
+		s    string
+		want int  // 期望偏移（秒，东为正）
+		fail bool // 期望解析失败（保持 UTC）
+	}{
+		{s: "CST-8", want: 8 * 3600},
+		{s: "UTC+8", want: -8 * 3600},
+		{s: "CST-8:30", want: 8*3600 + 30*60},
+		{s: "UTC+5:45", want: -(5*3600 + 45*60)},
+		{s: "UTC", fail: true},      // 无偏移（由 LoadLocation 处理）
+		{s: "CST8", fail: true},     // 缺符号
+		{s: "-8", fail: true},       // 缺名称
+		{s: "CST-8:60", fail: true}, // 分钟越界
+		{s: "CST-8:30:15", fail: true},
+		{s: "EST5EDT,M3.2.0,M11.1.0", fail: true}, // 含夏令时规则：不解析，保持 UTC
+		{s: "Asia/Shanghai", fail: true},          // IANA 名（由 LoadLocation 处理）
+		{s: "", fail: true},
+	}
+	for _, c := range cases {
+		loc := parsePosixTZ(c.s)
+		if c.fail {
+			if loc != nil {
+				t.Errorf("parsePosixTZ(%q) 期望 nil，got %v", c.s, loc)
+			}
+			continue
+		}
+		if loc == nil {
+			t.Errorf("parsePosixTZ(%q) 期望成功", c.s)
+			continue
+		}
+		_, off := time.Now().In(loc).Zone()
+		if off != c.want {
+			t.Errorf("parsePosixTZ(%q) 偏移 = %d，期望 %d", c.s, off, c.want)
+		}
+	}
+}
