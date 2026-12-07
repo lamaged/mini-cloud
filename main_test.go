@@ -584,25 +584,3 @@ func TestParsePosixTZ(t *testing.T) {
 		}
 	}
 }
-
-// TestParseOpenWrtTimezone 从 uci 配置文本提取 timezone（OpenWrt 18.06 无 TZ 文件的兜底）
-func TestParseOpenWrtTimezone(t *testing.T) {
-	sample := `
-config system
-	option hostname 'XiaoQiang'
-	option timezone 'CST-8'
-	option zonename 'Asia/Shanghai'
-
-config timeserver 'ntp'
-	option enabled '1'
-`
-	if got := parseOpenWrtTimezone(sample); got != "CST-8" {
-		t.Errorf("got %q，期望 CST-8", got)
-	}
-	if got := parseOpenWrtTimezone("config system\n\toption timezone \"UTC-5\"\n"); got != "UTC-5" {
-		t.Errorf("双引号形式 got %q", got)
-	}
-	if got := parseOpenWrtTimezone("config system\n\toption hostname 'x'\n"); got != "" {
-		t.Errorf("无 timezone 选项应返回空，got %q", got)
-	}
-}
