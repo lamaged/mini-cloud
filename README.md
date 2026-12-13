@@ -182,6 +182,20 @@ mcrypt.exe encrypt -key vault.key -in 明文目录 -out 上传目录
 
 ---
 
+## 仓库结构
+
+| 路径 | 内容 |
+|---|---|
+| `main.go`、`internal/`、`drivers/`、`cmd/` | 程序代码（含各包测试 `*_test.go`——测试随代码入库，是质量与回归的依据，不进入部署包） |
+| `config.example.json`、`env.example.sh` | 配置与环境模板（真实配置与凭证永不入库） |
+| `scripts/` | 部署、开机自启与回归脚本 |
+| `docs/design*.md`、`docs/process.md`、`docs/vault-feasibility.md`、`docs/wol.md` | 设计、流程与专项指导文档 |
+| `docs/review/` | 历年审核与验收档案（按版本分目录：`v0.10/` `v1.1/` `v1.2/` `v1.3/` `v1.3.1/`） |
+| `docs/archive/` | 历史文档（旧版本验收清单与测试手册） |
+| `PROGRESS.md`、`TODO.md` | 进度、审核处置与拍板记录（过程留痕） |
+| `README.md`、`CLAUDE.md` | 使用文档与开发指引 |
+| `LICENSE` | MIT 许可证 |
+
 ## 给开发者
 
 技术文档索引（README 面向使用者，设计与实现细节都在这里）：
@@ -191,8 +205,8 @@ mcrypt.exe encrypt -key vault.key -in 明文目录 -out 上传目录
 | [docs/design.md](docs/design.md) | 功能设计（含 Vault 加密体系、Phase 2 容器方案） |
 | [docs/vault-feasibility.md](docs/vault-feasibility.md) | 可行性实测（AX6 性能、CDN Range、URL 时效数据） |
 | [docs/process.md](docs/process.md) | 开发与审核流程（角色、铁律、六道闸门） |
-| [docs/review/](docs/review/) | 历次审核报告与验收报告归档 |
-| [docs/testing-manual-v1.2.0.md](docs/testing-manual-v1.2.0.md) | 真机验收测试手册 |
+| [docs/review/](docs/review/) | 历次审核报告与验收报告归档（按版本分目录） |
+| [docs/archive/testing-manual-v1.2.0.md](docs/archive/testing-manual-v1.2.0.md) | v1.2.0 真机验收测试手册（历史文档） |
 
 ---
 
@@ -324,4 +338,4 @@ tail -f /data/mini-cloud/mini-cloud.log
 
 ## License
 
-MIT
+MIT，见 [LICENSE](LICENSE)。

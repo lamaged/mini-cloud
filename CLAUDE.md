@@ -91,8 +91,8 @@ main.go（Basic Auth、路由、根索引页）
 - TODO.md —— 待拍板事项、技术债、驳回待裁决。
 - docs/vault-feasibility.md —— Vault 加密方案可行性报告（AX6 性能、CDN Range、URL 时效实测数据）。
 - docs/wol.md —— 远程开机指导文档（思路/关键点/举例；入口为管理页「远程开机」卡片）。
-- docs/acceptance-v0.10.0.md —— v0.10.0 真机验收清单（闸门⑤ 对着勾执行）。
-- docs/review/ —— 外部评审报告归档。
+- docs/archive/acceptance-v0.10.0.md —— v0.10.0 真机验收清单（历史文档）。
+- docs/review/ —— 外部评审报告归档（按版本分目录 v0.10/v1.1/v1.2/v1.3/v1.3.1）。
 
 ## 隐私与脱敏（硬规则，PM 拍板 2026-11-22）
 

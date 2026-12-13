@@ -9,10 +9,14 @@ state/
 # 测试数据
 data/
 
-# 编译产物
+# 编译产物（主程序与加密工具）
 mini-cloud
 mini-cloud-arm64
 mini-cloud-arm64-upx
+mcrypt
+*.exe
+*.test
+*.out
 
 # 本地开发环境脚本
 env.sh
@@ -20,11 +24,8 @@ env.sh
 # Claude Code
 .claude/
 
-# Go build artifacts
-*.exe
-*.test
-*.out
-docs/review/*.log
+# 审核过程中的临时日志（含签名 URL，不入库）
+docs/review/**/*.log
 
 # 真机验收日志（运行时数据，本地留存不入库）
 test_log/
@@ -32,11 +33,6 @@ test_log/
 # Vault 主密钥（永不入库——误提交 = 云盘加密数据失去保护）
 vault.key
 *.key
-
-# 加密工具构建产物
-mcrypt
-mini-cloud
-mini-cloud-arm64
 
 # 本地私有笔记（脱敏自查清单等，含真实地址；永不入库）
 .private/
