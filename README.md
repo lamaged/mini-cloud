@@ -308,6 +308,18 @@ tail -f /data/mini-cloud/mini-cloud.log
   - 根导航页与根 PROPFIND 的显示名在过期时变为「移动云盘authorization已经过期，请更新」
   - 明确移动云盘 RCS token 约 30 天硬过期、服务端不接受过期后续期，需用户手动更新 `authorization`
 
+## AI 辅助与外部审核
+
+本项目的开发与审核过程有 AI 工具参与，如实说明如下：
+
+| 角色 | 工具 | 参与内容 |
+|---|---|---|
+| 开发辅助 | Claude Code（Anthropic 的 AI 编程助手；本仓库使用期间后台模型为 DeepSeek） | 代码与文档的起草、修改、测试 |
+| 外部审核 | ChatGPT（OpenAI） | 设计评审、代码审核、安全审核、文档审阅；意见由项目维护者转交，逐条评估处置 |
+
+所有 AI 产出（代码、文档、审核意见）均由项目维护者评估后决定采纳与否；最终实现、
+测试与发版责任由维护者承担。审核意见与处置记录见 [PROGRESS.md](PROGRESS.md)。
+
 ---
 
 ## License

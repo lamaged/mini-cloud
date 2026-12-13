@@ -45,7 +45,7 @@ mini-cloud 在其中的角色：**只负责写 boot.cfg 和发唤醒包**，通�
 | 层 | 前提 | 说明 |
 |---|---|---|
 | 目标机 | BIOS 的 LAN BootROM 设为 UEFI | 让 GRUB 能看到网卡（`net_dhcp` 报 no network card found 就是这项没开） |
-| 目标机 | 不支持 Secure Boot | GRUB 才能自由加载 `http` 模块。本例机器 BIOS 中无此选项（`msinfo32` 显示"不支持"）；**如果你的机器支持 Secure Boot，本方案未验证**，可能需要先关闭 |
+| 目标机 | 不支持 Secure Boot | GRUB 才能自由加载 `http` 模块。本例机器 BIOS 中无此选项（`msinfo32` 显示"不支持"）；**本方案未在开启 Secure Boot 的机器上验证**——先照原样操作，若 GRUB 加载 `http` 模块失败，再把关闭 Secure Boot 作为排查手段尝试，它不是所有机器的必须步骤 |
 | 目标机 | 双系统都完成网卡 WOL 设置 | 从哪个系统关机，网卡就保持哪个系统的设置——只配一个系统，另一个系统关机后唤不醒 |
 | 路由器 | nginx 在 80 端口托管 boot.cfg | 静态文件 + `no-store`；GRUB 经 HTTP 读取 |
 | 路由器 | etherwake 可用 | 安装位置因固件而异（见 §4.3）；程序按配置的绝对路径调用 |
@@ -63,7 +63,7 @@ mini-cloud 在其中的角色：**只负责写 boot.cfg 和发唤醒包**，通�
 | `<router-ip>` | 路由器的内网 IP | 路由器管理页面或 `ip -br addr`（路由器上） |
 | `<target-mac>` | 目标机**有线网卡**的 MAC 地址 | 目标机进任一系统：Windows `ipconfig /all` 看"物理地址"；Ubuntu `ip -br link` 看 `link/ether`。示例：`AA:BB:CC:DD:EE:FF`（伪造值） |
 | `<wol-interface>` | 路由器上目标机所在的 LAN 接口 | OpenWrt 常见是桥接口 `br-lan`；`brctl show` 或 `ip -br link` 确认 |
-| `<ubunt-menu-id>` | Ubuntu 在 GRUB 菜单里的 ID | §7.1，示例值可以是标题 `Ubuntu` |
+| `<ubuntu-menu-id>` | Ubuntu 在 GRUB 菜单里的 ID | §7.1，示例值可以是标题 `Ubuntu` |
 | `<windows-grub-id>` | Windows 在 GRUB 菜单里的 ID | §7.1，形如 `osprober-efi-XXXXXXXX` |
 | `<ubuntu-nic>` | Ubuntu 里有线网卡的名字 | Ubuntu 上 `ip -br link`，形如 `enp1s0`（因机器而异） |
 
@@ -86,6 +86,11 @@ nginx -t
 ```
 nginx: the configuration file /etc/nginx/nginx.conf syntax is ok
 ```
+
+**注意**：nginx 主配置里常通过 `include /etc/nginx/conf.d/*.conf;` 这类语句引入其他
+文件，真正的 `server { }` 块可能就写在被 include 的文件里。新增配置要放到**实际处理
+80 端口请求的那个 server 块**中——如果主文件里只看到 include，就顺着 include 的路径
+去对应文件里找 `server { }`。
 
 **第二步：先备份，再编辑。**
 
@@ -145,7 +150,7 @@ cp /etc/nginx/nginx.conf.bak.wol /etc/nginx/nginx.conf
 
 ```bash
 mkdir -p /data/grub
-echo 'set default="<ubunt-menu-id>"' > /data/grub/boot.cfg
+echo 'set default="<ubuntu-menu-id>"' > /data/grub/boot.cfg
 cat /data/grub/boot.cfg
 ```
 
@@ -165,7 +170,9 @@ curl -v http://<router-ip>/grub/boot.cfg
 - `HTTP/1.1 200 OK`，无 301/302 跳转；
 - `Content-Type: text/plain`；
 - 响应体为 `set default="..."`；
-- 无 `Content-Encoding: gzip`。
+- 无 `Content-Encoding: gzip`；
+- 响应头里能看到 `Cache-Control: no-store`（这是远程选系统能切得动的关键，缺了要回头
+  检查 §4.1 的 location 配置）。
 
 > 持久化说明：在小米/红米固件下 `/data/grub/` 和 `/etc/nginx/nginx.conf` 重启、断电
 > 均保留，只要不刷固件即可。
@@ -179,7 +186,7 @@ curl -v http://<router-ip>/grub/boot.cfg
 echo 'set default="<windows-grub-id>"' > /data/grub/boot.cfg
 
 # 下次启动进 Ubuntu
-echo 'set default="<ubunt-menu-id>"' > /data/grub/boot.cfg
+echo 'set default="<ubuntu-menu-id>"' > /data/grub/boot.cfg
 ```
 
 配合 §4.3 的唤醒命令，就是最原始的「预设系统 + 远程开机」：
@@ -280,8 +287,8 @@ find / -name "ether*" -type f 2>/dev/null
    连待机电都断掉，唤不醒。
 
 > 本例机器 BIOS 中没有 Secure Boot 选项，`msinfo32` 显示"不支持"，因此无需关闭，
-> GRUB 加载 `http` 模块不受签名限制。**如果你的机器开启着 Secure Boot，本方案未验证**，
-> 可能需要先关闭它再试。
+> GRUB 加载 `http` 模块不受签名限制。**如果你的机器开启着 Secure Boot，本方案未验证**
+> ——先照原样操作；若 GRUB 加载 `http` 模块失败，再把关闭 Secure Boot 作为排查手段试一次。
 
 ## 7. 目标机 Ubuntu：让 GRUB 能读网上的 boot.cfg
 
@@ -398,7 +405,7 @@ Realtek PCIe GbE Family Controller）；你的机器可能是别的网卡，方�
 **电源管理选项卡**：设备管理器 → 有线网卡 → 属性 → 电源管理：
 
 - ✅ 允许此设备唤醒计算机
-- ✅ 只允许幻数据包唤醒计算机
+- ✅ 只允许魔术数据包唤醒计算机
 
 **高级选项卡**：确认以下项为 `Enabled`（名称因驱动版本略有差异）：
 
@@ -428,13 +435,15 @@ ls /etc/netplan/
 
 通常叫 `00-installer-config.yaml` 或 `50-cloud-init.yaml`，以实际为准。
 
-**第二步：编辑配置文件。**
+**第二步：先备份，再编辑。**
 
 ```bash
+sudo cp /etc/netplan/50-cloud-init.yaml /etc/netplan/50-cloud-init.yaml.bak
 sudo nano /etc/netplan/50-cloud-init.yaml
 ```
 
-（文件名换成上一步实际看到的。）
+（文件名换成上一步实际看到的。）**不要用下面的示例内容整个覆盖原文件**——只在你现有
+配置的基础上增改；改坏了可以用备份恢复。
 
 **第三步：在网卡下级加入 `wakeonlan: true`。**
 
