@@ -13,8 +13,7 @@
 # 开发机不作为客户端登录路由器。本脚本不含任何凭证。
 #
 # 用法：./scripts/deploy-prepare.sh
-# 可覆盖变量：STAGING_DIR（暂存目录，默认 ~/mini-cloud-staging）、
-#             UPX（upx 路径，默认 ~/upx-5.2.1-amd64_linux/upx）
+# 可覆盖变量：STAGING_DIR（暂存目录，默认 ~/mini-cloud-staging）
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
