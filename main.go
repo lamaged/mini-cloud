@@ -898,12 +898,8 @@ h1{font-size:22px;border-bottom:2px solid #0366d6;padding-bottom:10px}
 <p>已配置 %d 个云盘：</p>
 `, len(mounts))
 
-	hasProblem := false
 	for _, m := range mounts {
 		st, _ := m.snapshot()
-		if st != statusHealthy {
-			hasProblem = true
-		}
 		color := "ok"
 		switch st {
 		case statusWarning:
@@ -925,11 +921,10 @@ h1{font-size:22px;border-bottom:2px solid #0366d6;padding-bottom:10px}
 </a>`, html.EscapeString(href), color, html.EscapeString(label))
 	}
 
-	// PM 拍板 2026-11-24：全部正常时首页不显示「管理」链接，只有出问题时才显示。
-	// v1.3.1 扩展（P1-1，PM 确认 2026-12-05）：远程开机有效时管理页是正常使用入口，
-	// 同样显示（现读现校验，与卡片显隐一致）。
-	wakeOpen := waker != nil && waker.Card() != nil
-	if (hasAdmin && hasProblem) || wakeOpen {
+	// 管理链接（PM 拍板 2026-12-13 简化）：删除「出问题才显示」的旧判断逻辑，
+	// 只保留一条「管理页存在就显示」——管理页存在 = 有可更新挂载，或远程开机有效
+	// （现读现校验，与卡片显隐一致）；两者皆无时管理页本身 404，不显示死链接。
+	if hasAdmin || (waker != nil && waker.Card() != nil) {
 		fmt.Fprint(w, `<p><a class="admin" href="/admin">管理</a></p>`)
 	}
 

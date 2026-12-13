@@ -58,8 +58,8 @@ func TestServeRootPropfindEscapesXML(t *testing.T) {
 	}
 }
 
-// TestServeRootIndexEscapesHTML：挂载名/前缀转义 + 全正常时（PM 拍板 2026-11-24）
-// 首页不显示「管理」链接。
+// TestServeRootIndexEscapesHTML：挂载名/前缀转义 + 有可更新挂载时首页显示「管理」链接
+// （PM 拍板 2026-12-13：删除「出问题才显示」逻辑，只保留「管理页存在就显示」）。
 func TestServeRootIndexEscapesHTML(t *testing.T) {
 	mounts := []*MountRuntime{mkMount("mobile", "/<script>", statusHealthy)}
 	rec := httptest.NewRecorder()
@@ -73,31 +73,31 @@ func TestServeRootIndexEscapesHTML(t *testing.T) {
 	if !strings.Contains(body, "%3Cscript%3E") {
 		t.Errorf("expected percent-encoded prefix in HTML, got: %s", body)
 	}
-	if strings.Contains(body, `href="/admin"`) {
-		t.Errorf("admin link must be hidden when all mounts healthy: %s", body)
+	if !strings.Contains(body, `href="/admin"`) {
+		t.Errorf("admin link must show when updater mounts exist: %s", body)
 	}
 }
 
-// TestServeRootIndexAdminLinkOnProblem：有异常挂载时「管理」链接出现
-func TestServeRootIndexAdminLinkOnProblem(t *testing.T) {
-	mounts := []*MountRuntime{
-		mkMount("mobile", "/mobile", statusHealthy),
-		mkMount("baidu", "/baidu", statusUnavailable),
-	}
+// TestServeRootIndexAdminLinkShown：有可更新挂载时「管理」链接始终显示
+// （PM 拍板 2026-12-13：无论挂载是否有问题）
+func TestServeRootIndexAdminLinkShown(t *testing.T) {
+	mounts := []*MountRuntime{mkMount("mobile", "/mobile", statusHealthy)}
 	rec := httptest.NewRecorder()
 	serveRootIndex(rec, mounts, true, nil)
 	if !strings.Contains(rec.Body.String(), `href="/admin"`) {
-		t.Errorf("admin link missing when a mount has problem: %s", rec.Body.String())
+		t.Errorf("admin link missing when updater mounts exist: %s", rec.Body.String())
 	}
 }
 
+// TestServeRootIndexNoAdminLink：无更新能力且无远程开机时，管理页本身 404，
+// 首页不显示死链接（PM 拍板 2026-12-13）
 func TestServeRootIndexNoAdminLink(t *testing.T) {
 	mounts := []*MountRuntime{mkMount("mobile", "/mobile", statusUnavailable)}
 	rec := httptest.NewRecorder()
 	serveRootIndex(rec, mounts, false, nil)
 
 	if strings.Contains(rec.Body.String(), "/admin") {
-		t.Error("admin link should be absent when hasAdmin=false")
+		t.Error("admin link should be absent when admin page is closed")
 	}
 }
 
@@ -535,8 +535,8 @@ func mkWakeEnabled(t *testing.T) *wake.Waker {
 	return wake.NewWaker(dir)
 }
 
-// TestServeRootIndexWakeLink 首页「管理」链接条件扩展（P1-1，PM 确认 2026-12-05）：
-// 挂载全正常且无更新能力时，远程开机有效也显示管理链接
+// TestServeRootIndexWakeLink 首页「管理」链接最终口径（PM 拍板 2026-12-13）：
+// 无更新能力但远程开机有效时，管理页存在 → 显示链接
 func TestServeRootIndexWakeLink(t *testing.T) {
 	rec := httptest.NewRecorder()
 	serveRootIndex(rec, []*MountRuntime{mkMount("天翼云盘", "/天翼云盘", statusHealthy)}, false, mkWakeEnabled(t))
