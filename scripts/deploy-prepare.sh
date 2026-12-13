@@ -6,8 +6,8 @@
 #
 # 弃用 UPX（PM 拍板 2026-12-13）：AX6 的 /data 分区是 UBIFS 实时压缩文件系统，
 # UPX 压缩后的数据文件系统无法再压缩（占满文件自身大小），不压缩反而实际占用
-# 只多约 1M，且省去加载解压开销、消除兼容风险。文件名保持 mini-cloud-arm64-upx
-# 不变（2026-11-27 拍板不改名，避免设备侧脚本改动）。
+# 只多约 1M，且省去加载解压开销、消除兼容风险。
+# 文件名 mini-cloud-arm64（PM 拍板 2026-12-13 改名，弃用 UPX 后 upx 字样无意义）。
 #
 # 部署方向（铁律 5 / docs/process.md）：路由器作为 SSH 客户端主动连接开发机拉取；
 # 开发机不作为客户端登录路由器。本脚本不含任何凭证。
@@ -32,16 +32,16 @@ BUILD_DIR=$(mktemp -d)
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
 echo "==> 交叉编译（ARM64 静态，-s -w 去符号；不用 UPX，见文件头说明）"
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$BUILD_DIR/mini-cloud-arm64-upx" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o "$BUILD_DIR/mini-cloud-arm64" .
 
 echo "==> 放入暂存目录: $STAGING_DIR"
 mkdir -p "$STAGING_DIR"
-cp "$BUILD_DIR/mini-cloud-arm64-upx" "$STAGING_DIR/mini-cloud-arm64-upx"
+cp "$BUILD_DIR/mini-cloud-arm64" "$STAGING_DIR/mini-cloud-arm64"
 
 # 加密工具 Windows 版（铁律 5 跨平台：PM 在 Windows 上传云盘文件，发版必交付）
 echo "==> 编译加密工具 Windows 版（mcrypt.exe）"
 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o "$STAGING_DIR/mcrypt.exe" ./cmd/mcrypt/
 
-SIZE=$(stat -c%s "$STAGING_DIR/mini-cloud-arm64-upx")
-echo "==> 完成：$STAGING_DIR/mini-cloud-arm64-upx"
+SIZE=$(stat -c%s "$STAGING_DIR/mini-cloud-arm64")
+echo "==> 完成：$STAGING_DIR/mini-cloud-arm64"
 echo "==> 文件体积（铁律 10 观察项；AX6 /data 为 UBIFS 实时压缩，实际占用小于文件大小）: $SIZE 字节"

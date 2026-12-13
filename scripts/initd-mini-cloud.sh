@@ -30,7 +30,7 @@ START=99
 
 # ---- mini-cloud 路径与访问地址 ----
 MC_DIR=/data/mini-cloud
-MC_BIN="$MC_DIR/mini-cloud-arm64-upx"
+MC_BIN="$MC_DIR/mini-cloud-arm64"
 MC_CFG="$MC_DIR/config/config.json"
 MC_LOG="$MC_DIR/log/mini-cloud.log"
 MC_HOST="<router-ip>"

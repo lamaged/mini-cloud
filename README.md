@@ -47,7 +47,7 @@
 
 | 文件 | 用途 |
 |---|---|
-| `mini-cloud-arm64-upx` | 路由器上运行的主程序 |
+| `mini-cloud-arm64` | 路由器上运行的主程序 |
 | `mcrypt.exe` | Windows 上的加密工具（不用加密功能可不要） |
 
 ### 第 2 步：写配置文件
@@ -79,13 +79,13 @@
 
 ### 第 3 步：传到路由器
 
-把 `mini-cloud-arm64-upx` 和 `config.json` 放到路由器的 `/data/mini-cloud/` 目录（目录不存在就先建）。两种传法：
+把 `mini-cloud-arm64` 和 `config.json` 放到路由器的 `/data/mini-cloud/` 目录（目录不存在就先建）。两种传法：
 
 - **图形界面（WinSCP）**：用 WinSCP 拖过去即可；
 - **命令行**：在电脑的终端里执行：
 
 ```bash
-scp mini-cloud-arm64-upx root@<router-ip>:/data/mini-cloud/
+scp mini-cloud-arm64 root@<router-ip>:/data/mini-cloud/
 scp config.json root@<router-ip>:/data/mini-cloud/config/config.json
 ```
 
@@ -96,8 +96,8 @@ scp config.json root@<router-ip>:/data/mini-cloud/config/config.json
 SSH 登录路由器（`ssh root@<router-ip>`），执行：
 
 ```bash
-chmod +x /data/mini-cloud/mini-cloud-arm64-upx
-/data/mini-cloud/mini-cloud-arm64-upx -config /data/mini-cloud/config/config.json >> /data/mini-cloud/mini-cloud.log 2>&1 &
+chmod +x /data/mini-cloud/mini-cloud-arm64
+/data/mini-cloud/mini-cloud-arm64 -config /data/mini-cloud/config/config.json >> /data/mini-cloud/mini-cloud.log 2>&1 &
 ```
 
 看到日志里有「Gateway 启动」就成功了：
@@ -236,13 +236,13 @@ mcrypt.exe encrypt -key vault.key -in 明文目录 -out 上传目录
 
 ```bash
 # 默认（只记关键节点）
-/data/mini-cloud/mini-cloud-arm64-upx -config /data/mini-cloud/config/config.json
+/data/mini-cloud/mini-cloud-arm64 -config /data/mini-cloud/config/config.json
 
 # 排查卡顿/内存问题
-/data/mini-cloud/mini-cloud-arm64-upx -config /data/mini-cloud/config/config.json -debug
+/data/mini-cloud/mini-cloud-arm64 -config /data/mini-cloud/config/config.json -debug
 
 # 长期运行（日志文件长得最慢）
-/data/mini-cloud/mini-cloud-arm64-upx -config /data/mini-cloud/config/config.json -quiet
+/data/mini-cloud/mini-cloud-arm64 -config /data/mini-cloud/config/config.json -quiet
 
 # 盯着日志看实时输出
 tail -f /data/mini-cloud/mini-cloud.log

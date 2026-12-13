@@ -27,8 +27,7 @@ go build -o mini-cloud .
 
 # 交叉编译（OpenWrt ARM64 路由器，发版/真机验收必用）
 # 不用 UPX（PM 拍板 2026-12-13：AX6 /data 为 UBIFS 实时压缩，UPX 反而占满自身大小且付解压代价）；
-# 文件名保持 mini-cloud-arm64-upx 不变（2026-11-27 拍板不改名）
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o mini-cloud-arm64-upx .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o mini-cloud-arm64 .
 
 # 加密工具 Windows 版（铁律 5 跨平台：云盘上传在 Windows，每次发版必交付）
 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o mcrypt.exe ./cmd/mcrypt/

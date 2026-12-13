@@ -101,7 +101,7 @@
 
 ## 4. 回滚策略
 
-- 每次部署保留上一个可用二进制（`mini-cloud-arm64-upx.prev`）。
+- 每次部署保留上一个可用二进制（`mini-cloud-arm64.prev`）。
 - 凭证网页更新写入 config.json 前始终备份 `config.json.bak`。
 - 回滚步骤：停止服务 → 恢复二进制与 config → 重启 → 验证根页面与挂载正常。
 
