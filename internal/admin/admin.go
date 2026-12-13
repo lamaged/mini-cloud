@@ -358,10 +358,15 @@ func (h *Handler) render(w http.ResponseWriter, status int, message, errMsg stri
 }
 
 var pageTmpl = template.Must(template.New("admin").Parse(`<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>mini-cloud 管理</title>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mini-cloud 管理</title>
 <style>
 body{font-family:sans-serif;max-width:640px;margin:30px auto;padding:0 20px}
-h1{font-size:20px;border-bottom:2px solid #0366d6;padding-bottom:10px}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid #0366d6;padding-bottom:10px}
+.hdr h1{font-size:20px;margin:0;padding:0;border:none;min-width:0;overflow-wrap:anywhere}
+.nav{flex:none;display:inline-block;padding:9px 18px;border:1px solid #0366d6;border-radius:6px;color:#0366d6;text-decoration:none;font-size:14px}
+.nav:hover{background:#f0f7ff}
 .err{color:#b00020;background:#fdecea;padding:10px;border-radius:6px}
 .ok{color:#1b5e20;background:#e8f5e9;padding:10px;border-radius:6px}
 .warn{color:#b26a00;background:#fff3e0;padding:8px;border-radius:6px;font-size:14px}
@@ -378,8 +383,9 @@ a{color:#0366d6}
 .wake-btns{display:flex;flex-wrap:wrap;justify-content:center;gap:10px}
 .wake-btn{display:inline-block;margin:0}
 .wake-btn button{margin-top:4px}
+@media (max-width:600px){body{margin:16px auto;padding:0 12px}input[type=password],input[type=text],button{font-size:16px}}
 </style></head><body>
-<h1>☁️ mini-cloud 凭证管理</h1>
+<div class="hdr"><h1>☁️ mini-cloud 凭证管理</h1><a class="nav" href="/">返回</a></div>
 {{if .Error}}<p class="err">{{.Error}}</p>{{end}}
 {{if .Message}}<p class="ok">{{.Message}}</p>{{end}}
 {{range .Mounts}}
@@ -428,7 +434,6 @@ a{color:#0366d6}
 <button type="submit">重启服务</button>
 </form>
 {{end}}
-<p><a href="/">返回导航页</a></p>
 </body></html>
 `))
 
@@ -454,18 +459,24 @@ func (h *Handler) renderOAuth(w http.ResponseWriter, mountName, authURL, message
 }
 
 var oauthTmpl = template.Must(template.New("oauth").Parse(`<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>mini-cloud 百度授权</title>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mini-cloud 百度授权</title>
 <style>
 body{font-family:sans-serif;max-width:640px;margin:30px auto;padding:0 20px}
-h1{font-size:20px;border-bottom:2px solid #0366d6;padding-bottom:10px}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid #0366d6;padding-bottom:10px}
+.hdr h1{font-size:20px;margin:0;padding:0;border:none;min-width:0;overflow-wrap:anywhere}
+.nav{flex:none;display:inline-block;padding:9px 18px;border:1px solid #0366d6;border-radius:6px;color:#0366d6;text-decoration:none;font-size:14px}
+.nav:hover{background:#f0f7ff}
 .err{color:#b00020;background:#fdecea;padding:10px;border-radius:6px}
 .ok{color:#1b5e20;background:#e8f5e9;padding:10px;border-radius:6px}
 label{display:block;margin:10px 0 4px;font-size:14px;color:#333}
 input[type=text]{width:100%;box-sizing:border-box;padding:8px;border:1px solid #ccc;border-radius:4px;font-size:14px}
 button{margin-top:12px;padding:8px 22px;background:#0366d6;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:14px}
 a{color:#0366d6}
+@media (max-width:600px){body{margin:16px auto;padding:0 12px}input[type=text],button{font-size:16px}}
 </style></head><body>
-<h1>☁️ mini-cloud 百度授权（{{.Mount}}）</h1>
+<div class="hdr"><h1>☁️ mini-cloud 百度授权（{{.Mount}}）</h1><a class="nav" href="/admin">返回</a></div>
 {{if .Error}}<p class="err">{{.Error}}</p>{{end}}
 {{if .Message}}<p class="ok">{{.Message}}</p>{{end}}
 {{if .AuthURL}}
@@ -481,7 +492,6 @@ a{color:#0366d6}
 <button type="submit">完成授权</button>
 </form>
 {{end}}
-<p><a href="/admin">返回管理页</a></p>
 </body></html>
 `))
 
@@ -555,16 +565,21 @@ func (h *Handler) renderRestart(w http.ResponseWriter) {
 }
 
 var restartTmpl = template.Must(template.New("restart").Parse(`<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>mini-cloud 正在重启</title>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mini-cloud 正在重启</title>
 <style>
 body{font-family:sans-serif;max-width:640px;margin:30px auto;padding:0 20px}
-h1{font-size:20px;border-bottom:2px solid #0366d6;padding-bottom:10px}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid #0366d6;padding-bottom:10px}
+.hdr h1{font-size:20px;margin:0;padding:0;border:none;min-width:0}
+.nav{flex:none;display:inline-block;padding:9px 18px;border:1px solid #0366d6;border-radius:6px;color:#0366d6;text-decoration:none;font-size:14px}
+.nav:hover{background:#f0f7ff}
 .ok{color:#1b5e20;background:#e8f5e9;padding:10px;border-radius:6px}
 a{color:#0366d6}
+@media (max-width:600px){body{margin:16px auto;padding:0 12px}}
 </style></head><body>
-<h1>☁️ mini-cloud</h1>
+<div class="hdr"><h1>☁️ mini-cloud</h1><a class="nav" href="/">返回主页</a></div>
 <p class="ok">正在重启服务，请稍候几秒后刷新页面……</p>
 <p>若 1 分钟后仍未恢复，请 SSH 登录路由器手工重启 mini-cloud 进程。</p>
-<p><a href="/">返回首页</a></p>
 </body></html>
 `))

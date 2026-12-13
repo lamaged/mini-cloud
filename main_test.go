@@ -76,6 +76,10 @@ func TestServeRootIndexEscapesHTML(t *testing.T) {
 	if !strings.Contains(body, `href="/admin"`) {
 		t.Errorf("admin link must show when updater mounts exist: %s", body)
 	}
+	// 移动端适配（PM 拍板 2026-12-13）：必须有 viewport meta，否则手机按桌面宽度渲染后再缩小
+	if !strings.Contains(body, `name="viewport"`) {
+		t.Errorf("missing viewport meta: %s", body)
+	}
 }
 
 // TestServeRootIndexAdminLinkShown：有可更新挂载时「管理」链接始终显示

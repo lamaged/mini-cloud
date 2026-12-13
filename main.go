@@ -878,12 +878,24 @@ func xmlText(s string) string {
 }
 
 func serveRootIndex(w http.ResponseWriter, mounts []*MountRuntime, hasAdmin bool, waker *wake.Waker) {
+	// 管理入口（PM 拍板 2026-12-13）：管理页存在就显示——有可更新挂载，或远程开机有效
+	// （现读现校验，与卡片显隐一致）；两者皆无时管理页本身 404，不显示死链接。
+	// 位置：标题行右侧（PM 拍板 2026-12-13，移动端适配）。
+	nav := ""
+	if hasAdmin || (waker != nil && waker.Card() != nil) {
+		nav = `<a class="nav" href="/admin">管理</a>`
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprintf(w, `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>Mini Cloud WebDAV</title>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini Cloud WebDAV</title>
 <style>
 body{font-family:sans-serif;max-width:600px;margin:40px auto;padding:0 20px}
-h1{font-size:22px;border-bottom:2px solid #0366d6;padding-bottom:10px}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid #0366d6;padding-bottom:10px}
+.hdr h1{font-size:22px;margin:0;padding:0;border:none;min-width:0}
+.nav{flex:none;display:inline-block;padding:9px 18px;border:1px solid #0366d6;border-radius:6px;color:#0366d6;text-decoration:none;font-size:14px}
+.nav:hover{background:#f0f7ff}
 .card{display:block;padding:16px 20px;margin:12px 0;border:1px solid #ddd;border-radius:8px;text-decoration:none;color:#333}
 .card:hover{background:#f6f8fa;border-color:#0366d6}
 .card.nolink{cursor:default}
@@ -892,11 +904,11 @@ h1{font-size:22px;border-bottom:2px solid #0366d6;padding-bottom:10px}
 .card .name.ok{color:#333}
 .card .name.warning{color:#b26a00}
 .card .name.error{color:#b00020}
-.admin{display:inline-block;margin-top:8px}
+@media (max-width:600px){body{margin:16px auto;padding:0 12px}.hdr h1{font-size:19px}.nav{padding:10px 14px}}
 </style></head><body>
-<h1>☁️ Mini Cloud WebDAV</h1>
+<div class="hdr"><h1>☁️ Mini Cloud WebDAV</h1>%s</div>
 <p>已配置 %d 个云盘：</p>
-`, len(mounts))
+`, nav, len(mounts))
 
 	for _, m := range mounts {
 		st, _ := m.snapshot()
@@ -919,13 +931,6 @@ h1{font-size:22px;border-bottom:2px solid #0366d6;padding-bottom:10px}
 		fmt.Fprintf(w, `<a class="card" href="%s">
 <div class="name %s">%s</div>
 </a>`, html.EscapeString(href), color, html.EscapeString(label))
-	}
-
-	// 管理链接（PM 拍板 2026-12-13 简化）：删除「出问题才显示」的旧判断逻辑，
-	// 只保留一条「管理页存在就显示」——管理页存在 = 有可更新挂载，或远程开机有效
-	// （现读现校验，与卡片显隐一致）；两者皆无时管理页本身 404，不显示死链接。
-	if hasAdmin || (waker != nil && waker.Card() != nil) {
-		fmt.Fprint(w, `<p><a class="admin" href="/admin">管理</a></p>`)
 	}
 
 	fmt.Fprint(w, "</body></html>")

@@ -116,6 +116,13 @@ func TestPageRendersAndEscapes(t *testing.T) {
 	if !strings.Contains(body, "&lt;script&gt;") {
 		t.Error("expected escaped script tag in output")
 	}
+	// 移动端适配（PM 拍板 2026-12-13）：viewport meta + 标题行右侧「返回」按钮
+	if !strings.Contains(body, `name="viewport"`) {
+		t.Error("missing viewport meta")
+	}
+	if !strings.Contains(body, `<a class="nav" href="/">返回</a>`) {
+		t.Error("missing top-right back link")
+	}
 }
 
 func TestUpdateHappyPathOrder(t *testing.T) {

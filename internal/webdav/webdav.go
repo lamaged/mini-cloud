@@ -307,20 +307,26 @@ func (h *Handler) serveDirHTML(w http.ResponseWriter, r *http.Request, reqPath s
 }
 
 var dirHTMLTmpl = template.Must(template.New("dir").Parse(`<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>Index of {{.Path}}</title>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Index of {{.Path}}</title>
 <style>
 body{font-family:sans-serif;max-width:800px;margin:20px auto;padding:0 15px}
-h1{font-size:18px;border-bottom:1px solid #ddd;padding-bottom:10px}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid #ddd;padding-bottom:10px}
+.hdr h1{font-size:18px;margin:0;padding:0;border:none;min-width:0;overflow-wrap:anywhere}
+.nav{flex:none;display:inline-block;padding:8px 14px;border:1px solid #0366d6;border-radius:6px;color:#0366d6;text-decoration:none;font-size:14px}
+.nav:hover{background:#f0f7ff;text-decoration:none}
 a{text-decoration:none;color:#0366d6}
 a:hover{text-decoration:underline}
 .dir:before{content:"📁 "}
 .file:before{content:"📄 "}
 table{width:100%;border-collapse:collapse}
-td{padding:6px 10px;border-bottom:1px solid #eee}
+td{padding:6px 10px;border-bottom:1px solid #eee;overflow-wrap:anywhere}
 .size{text-align:right;color:#666;white-space:nowrap}
 .time{color:#999;font-size:13px;white-space:nowrap}
+@media (max-width:600px){body{margin:12px auto;padding:0 10px}td{padding:8px 6px}}
 </style></head><body>
-<h1>Index of {{.Path}}</h1>
+<div class="hdr"><h1>Index of {{.Path}}</h1><a class="nav" href="/">返回主页</a></div>
 <table>
 {{if .HasParent}}<tr><td><a class="dir" href="{{.Parent}}">..</a></td><td></td><td></td></tr>{{end}}
 {{range .Entries}}<tr><td><a class="{{if .IsDir}}dir{{else}}file{{end}}" href="{{.Href}}">{{.Name}}</a></td><td class="size">{{.Size}}</td><td class="time">{{.Time}}</td></tr>

@@ -322,6 +322,14 @@ func TestGetDirectory(t *testing.T) {
 	if !strings.HasPrefix(contentType, "text/html") {
 		t.Errorf("GET directory: expected text/html, got %q", contentType)
 	}
+	// 移动端适配（PM 拍板 2026-12-13）：viewport meta + 右上方「返回主页」链接（回根索引）
+	body := w.Body.String()
+	if !strings.Contains(body, `name="viewport"`) {
+		t.Error("GET directory: missing viewport meta")
+	}
+	if !strings.Contains(body, `<a class="nav" href="/">返回主页</a>`) {
+		t.Error("GET directory: missing home link")
+	}
 }
 
 // ============================================================
