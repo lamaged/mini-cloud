@@ -21,14 +21,22 @@
         {
             "name": "移动云盘",
             "type": "mobile",
-            "authorization": "Base64编码的认证令牌，从alist等工具获取"
+            "authorization": "Base64编码的认证令牌，登录移动云盘网页后从浏览器开发者工具获取"
         },
         {
             "name": "百度网盘",
             "type": "baidu",
-            "refresh_token": "从百度OAuth获取的refresh_token",
-            "client_id": "（可选）百度OAuth client_id，不填使用内置默认值",
-            "client_secret": "（可选）百度OAuth client_secret，不填使用内置默认值"
+            "refresh_token": "百度OAuth授权票据（可留空=尚未授权，之后到 /admin 管理页粘贴更新）",
+            "client_id": "（必填）百度网盘开放平台应用 AppKey（pan.baidu.com/union 控制台）",
+            "client_secret": "（必填）百度网盘开放平台应用 SecretKey（同上；缺这两项百度挂载启动即红色提示）"
         }
-    ]
+    ],
+    "vault": {
+        "enabled": true,
+        "key_file": "/data/mini-cloud/config/vault.key（master key 绝对路径，永不传上网盘）",
+        "paths": [
+            "backup（容器根名：云盘根目录下只放目录的文件夹，可多个；子目录为独立加密单元）"
+        ],
+        "max_streams": 3
+    }
 }

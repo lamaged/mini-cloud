@@ -1,59 +1,329 @@
-# Mini Cloud WebDAV Gateway
+# mini-cloud —— 把云盘变成装在你路由器上的只读硬盘
 
-轻量级只读 WebDAV 网关，将多个云盘（百度网盘、天翼云盘、移动云盘）桥接为统一的 WebDAV 服务，专为路由器（OpenWrt ARM64）等资源受限设备设计。
+## 这是什么
 
-## 支持的云盘
+把云盘变成装在你路由器上的**只读硬盘**：局域网里的电视、电脑、手机、平板，用任何一个支持 WebDAV
+的程序，就能浏览、播放、下载云盘里的文件；需要保密的文件，可以在上传之前先加密，云盘上只留密文。
 
-| 云盘 | 驱动类型 | 认证方式 | 视频播放 |
-|------|---------|---------|---------|
-| 天翼云盘（个人/家庭） | `tianyi` | 用户名+密码 | 302 重定向，直连 CDN |
-| 移动云盘（和彩云） | `mobile` | Authorization 令牌 | 302 重定向，直连 CDN |
-| 百度网盘 | `baidu` | refresh_token (OAuth2) | 服务端代理下载，支持 Range |
-| 本地文件系统 | `local` | 无 | 直接读取 |
+**主要功能：**
 
-## 架构
+- **文件共享**：不装客户端、不登录各家网盘 App——家里任何一台设备连上路由器，看到的是同一份文件列表。
+  照片、视频、设计稿、文档、素材包都能放，只读，不会被误删。
+- **大文件边播边取**：视频、音频支持拖动进度条（Range），不用等整个文件缓冲下来；
+  **加密过的视频同样能边解密边播放、照常拖动**；
+- **文件加密**：加密在**上传之前**于本地完成，云盘上只有密文。钥匙（`vault.key`）不上传云盘、不入代码仓库，
+  **务必离线备份一份**（丢钥匙 = 密文永久解不开；备份别放进存密文的那个网盘账号里）。
+- **远程开机**：管理页一键唤醒局域网内的电脑并选择本次启动的系统（WOL + GRUB 网络配置），
+  设置指导见 [docs/wol.md](docs/wol.md)。
 
+**它不是什么：**
+
+- 不是网盘客户端：**只读**，不能上传、删除、改名（加密文件及文件夹写入只有一条路：`mcrypt` 加密后，用网盘自己的 App 上传）；
+- 不是公网服务：默认只在局域网可用；想从外网访问要自己配反向代理，不在支持范围；
+
+**安全及风险**
+
+云盘上只有密文。没有路由器上的 `vault.key`，所有加密文件都无法解密
+（唯一的例外：连得上你的服务、并且知道 WebDAV 账号密码的人，可以让路由器替他解密）。
+
+| 安全 | 风险 |
+|---|---|
+| 云盘上只有密文，服务商看不到文件内容 | 拿到 `vault.key` 文件——可离线解密 |
+| 分享链接被转发，对方也只能拿到密文 | 能连上路由器所在网络、且知道 WebDAV 账号密码可在线读取 |
+| 云端文件被篡改会解密失败（GCM 校验），不会悄悄换成别的内容 | 文件大小、修改时间等元数据仍可推断 |
+| 仓库公开、只含密文的备份外泄，都不会泄露内容 | 弱口令被撞开（默认 `admin`/`admin`，部署第一步必须改） |
+
+> 只有放在加密目录（`vault.paths`）里的文件才受保护，其余目录仍是明文直读。
+
+---
+
+## 快速开始（第一次安装，照做 5 步）
+
+> 前提：红米 AX6 这类 **ARM64 架构的 OpenWrt 路由器**，已开启 SSH。下文命令里的 `<router-ip>` 换成你路由器的局域网地址（一般是 192.168.31.1，小米路由器出厂基本如此）。
+
+### 第 1 步：拿到程序
+
+两个文件：
+
+| 文件 | 用途 |
+|---|---|
+| `mini-cloud-arm64` | 路由器上运行的主程序 |
+| `mcrypt.exe` | Windows 上的加密工具（不用加密功能可不要） |
+
+### 第 2 步：写配置文件
+
+新建一个 `config.json`，照抄下面的模板，把占位符换成你的真实值（各网盘令牌的获取方式见[附录 A](#附录-a各云盘凭证怎么拿)）：
+
+```json
+{
+    "server": { "listen": ":8088", "username": "admin", "password": "请改成你的密码" },
+    "clouds": [
+        { "name": "天翼个人", "type": "tianyi", "username": "手机号", "password": "密码" },
+        { "name": "移动云盘", "type": "mobile", "authorization": "Base64令牌" }
+    ],
+    "vault": {
+        "enabled": true,
+        "key_file": "/data/mini-cloud/config/vault.key",
+        "paths": ["backup"],
+        "max_streams": 3
+    }
+}
 ```
-TV / Nova Player / 网易爆米花 / Infuse
-          │
-          ▼
-┌─────────────────────────┐
-│   Mini Cloud WebDAV     │  ← 路由器 (OpenWrt ARM64)
-│   :8088                 │
-│                         │
-│  ┌─────────────────────┐│
-│  │ WebDAV Handler      ││  PROPFIND / GET / HEAD / OPTIONS
-│  │ (Basic Auth)        ││
-│  └──────┬──────────────┘│
-│         │               │
-│  ┌──────▼──────────────┐│
-│  │ CachedReader        ││  目录缓存 + 链接缓存 (30s TTL)
-│  │ RetryReader         ││  失败重试 (最多3次)
-│  └──────┬──────────────┘│
-│         │               │
-│  ┌──────▼──────────────┐│
-│  │ Drivers             ││  ┌─────────┬──────────┬─────────┐
-│  │                     ││  │ tianyi  │ mobile   │ baidu   │
-│  │                     ││  │ session │ auth     │ OAuth2  │
-│  │                     ││  └─────────┴──────────┴─────────┘
-│  └─────────────────────┘│
-└─────────────────────────┘
-          │
-          ▼
-   ☁️ 天翼云盘 / 移动云盘 / 百度网盘
+
+说明：
+
+- `clouds` 里每加一个 `{}` 就多挂一个网盘——**没有固定上限，同一网盘类型可以配多个**（比如两个天翼账号各配一个），只要 `name` 不重复（它会显示在页面上）；实际能挂几个受路由器资源和网盘接口限制；
+- `vault.paths` = 加密容器根的名字（云盘根目录下的一个文件夹，只放目录不放文件），可多个；
+- **不用加密功能**就把整个 `vault` 段删掉；
+- 完整模板见 [config.example.json](config.example.json)（含百度网盘等所有支持的网盘）。
+
+### 第 3 步：传到路由器
+
+把 `mini-cloud-arm64` 和 `config.json` 放到路由器的 `/data/mini-cloud/` 目录（目录不存在就先建）。两种传法：
+
+- **图形界面（WinSCP）**：用 WinSCP 拖过去即可；
+- **命令行**：在电脑的终端里执行：
+
+```bash
+scp mini-cloud-arm64 root@<router-ip>:/data/mini-cloud/
+scp config.json root@<router-ip>:/data/mini-cloud/config/config.json
 ```
 
-### 认证刷新策略（各驱动独立）
+> **用加密功能的话**，启动前还要把钥匙传上去：先在 Windows 上生成钥匙（命令见[「上传加密文件」](#上传加密文件可选)里的 `keygen`，只做一次），再用 WinSCP 把 `vault.key` 拖到路由器的 `/data/mini-cloud/config/`（与 `key_file` 路径一致）。**钥匙没就位之前先别启动**（会直接报错退出）；不用加密就把 `config.json` 里的 `vault` 段删掉。
 
-| 驱动 | 策略 | 说明 |
-|------|------|------|
-| **天翼** | 被动响应 | API 返回 session 过期时触发刷新，**含家庭云 session 同步更新**；重试上限 1 次防死循环 |
-| **移动** | 不自动续期 | token 约 30 天硬过期，过期后显示空目录 + 提示名，需手动更新 authorization |
-| **百度** | 主动 + 被动 | OAuth2 access_token 过期前 5 分钟主动刷新 + 运行时 401 自动重试 |
+### 第 4 步：启动
 
-### 变更记录
+SSH 登录路由器（`ssh root@<router-ip>`），执行：
 
-#### v0.9.2 (2026-10-05)
+```bash
+chmod +x /data/mini-cloud/mini-cloud-arm64
+/data/mini-cloud/mini-cloud-arm64 -config /data/mini-cloud/config/config.json >> /data/mini-cloud/mini-cloud.log 2>&1 &
+```
+
+看到日志里有「Gateway 启动」就成功了：
+
+```bash
+tail -n 5 /data/mini-cloud/mini-cloud.log
+```
+
+### 第 5 步：验证
+
+- 浏览器打开 `http://<router-ip>:8088/`，输入 `config.json` 里设的用户名密码——能看到你的网盘列表 = 成功；
+- 电视/手机播放器：新建 WebDAV 源，地址填 `http://<router-ip>:8088/<网盘name>/`，账号密码同上（各家播放器的填法见[附录 B](#附录-b播放器怎么连)）。
+
+> **重启后自动运行（小抄）**：用仓库里现成的脚本——只用 WebDAV 选 [scripts/initd-mini-cloud.sh](scripts/initd-mini-cloud.sh)；还要开机从云盘取一个自己的应用（示例名 mihello）用 [scripts/initd-mini-cloud-mihello.sh](scripts/initd-mini-cloud-mihello.sh)。**两个只能装一个**（会抢 8088 端口）。三步：
+
+第 1 步：把选好的脚本下载到电脑上，改掉文件头带 `<...>` 的占位符（路由器地址、网盘名等，按注释填写）；操作约定与风险说明见 [scripts/README.md](scripts/README.md)。
+
+第 2 步：用 WinSCP 传到路由器的 `/etc/init.d/` 下，改名为你的服务名（如 `mini-cloud`），SSH 执行：
+
+```bash
+chmod +x /etc/init.d/<服务名>
+/etc/init.d/<服务名> enable
+```
+
+第 3 步：验证
+
+- **手工启动看状态**：`/etc/init.d/<服务名> start`——屏幕上会一步步显示 `[1/5] 检测网络........成功`、`[2/5] 检查系统时间........成功`……，看到「启动完成」即成功；哪一步失败会显示原因和建议；
+- **开机验证**：重启路由器，等 1 分钟，浏览器打开 `http://<router-ip>:8088/` 能看到网盘列表 = 自启成功（开机过程同样逐步记录在 `/tmp` 日志里，路径见 scripts/README.md）。
+
+---
+
+## 日常使用
+
+### 更新云盘令牌（移动 / 百度）
+
+移动云盘令牌约 30 天有效期，临近过期（剩余 <15 天）时程序会自动续期（续期结果只保存在 state 缓存，config 里的 authorization 保持不变）；自动续期失败或令牌已过期时，首页对应挂载显示黄色/红色。百度授权票据失效时首页对应挂载显示**红色**。打开 `http://<router-ip>:8088/admin`，在对应挂载的输入框粘贴新令牌即可，免 SSH。移动云盘更新后立即生效；百度更新后如果该挂载当时不可用，会提示「重启后生效」——点管理页底部的「重启服务」按钮即可（不用去路由器上操作）。
+
+百度还有更省事的方式：点「开始授权（跳转百度登录）」→ 在新打开的百度页面登录并同意 → 复制浏览器**地址栏的完整网址**粘回管理页 → 点「完成授权」，程序自动换好票据并保存。
+
+### 上传加密文件（可选）
+
+加密在 Windows 上做（`mcrypt.exe` 与 `vault.key` 放同一目录）：
+
+```bat
+:: 生成钥匙（只做一次！已存在会拒绝，--force 才覆盖——覆盖=旧加密文件全部解不开）
+mcrypt.exe keygen -key vault.key
+
+:: 加密一个文件夹：明文目录 → 上传目录（生成 上传目录\_mc\）
+mcrypt.exe encrypt -key vault.key -in 明文目录 -out 上传目录
+```
+
+把 `vault.key` 放到路由器的 `/data/mini-cloud/config/`（与 config.json 里 `key_file` 一致），然后用**网盘自己的 App** 把「上传目录」传到云盘根的 `backup/` 下。**传完等 5 分钟**（期间浏览一次该目录），加密文件自动出现，免重启。
+
+> 加密目录的结构规则：`backup/` 下只放文件夹；每个文件夹是一个独立加密单元（里面才有 `_mc`）。单元整体增删、不做内部修改。
+
+---
+
+## 常见问题（FAQ）
+
+| 现象 | 为什么 | 怎么办 |
+|---|---|---|
+| 页面提示「令牌已过期，请更新令牌」 | 移动云盘令牌过期且自动续期失败 | 打开 `/admin` 粘贴新令牌 |
+| 首页某个挂载显示红色 | 该挂载启动失败 / 凭据失效 / 连续两次健康检查失败（其余挂载不受影响） | 打开 `/admin` 看原因：令牌失效就更新令牌；配置缺 client_id/client_secret 就补 config.json；网络问题恢复后自动转回正常 |
+| 下载/播放时某个请求失败（503） | 同时解密的流超过 3 路（全局上限，防路由器内存爆掉） | 关掉一路再试；这是保护不是故障 |
+| 天翼的 4K 卡顿，移动的不卡 | 天翼高码率播放受 CDN 与网络时段影响较大，高峰期持续吞吐可能不足（实测 50–75 Mbps 随时段波动） | 换移动云盘播 4K，或避开高峰时段 |
+| 加密目录是空的 / 文件点开报错 | 多半是文件还没上传完（上传中间态） | 等上传完成，≤5 分钟自动恢复 |
+| 上传了加密目录却不显示 | `_mc` 放错层级（应放在 `backup/<目录名>/_mc`） | 云盘里移动 `_mc` 到正确位置；`/admin` 有对应警告 |
+| 想清日志 | 用覆盖清空 | `> /data/mini-cloud/mini-cloud.log`（部署脚本启动）或 `> /data/mini-cloud/log/mini-cloud.log`（自启脚本启动）（别用 rm 删文件） |
+| 忘记路由器地址/账号 | 看 config.json | `listen` 是端口，`username/password` 是登录账号 |
+
+---
+
+## 已知限制
+
+- 只读：不支持上传/删除/改名（写操作一律通过网盘自己的 App）；
+- 百度网盘挂载不启用加密（只读直连）；非会员高码率可能卡顿（百度 CDN 策略）；
+- 加密播放仅支持天翼 / 移动；
+- 天翼家庭高码率播放受 CDN 与网络时段影响较大，高峰期吞吐不足会卡顿（实测 50–75 Mbps 随时段波动，与网关无关）；
+- 进程崩溃后需手工重启：SSH 登录路由器，执行 `/etc/init.d/<服务名> restart`（服务名是安装自启脚本时起的名字）；
+- 局域网内 HTTP 明文传输（含 Basic Auth 口令）；需要更安全请自行前置 HTTPS 反向代理；
+- 仅支持单账户单用户。
+
+---
+
+## 仓库结构
+
+| 路径 | 内容 |
+|---|---|
+| `main.go`、`internal/`、`drivers/`、`cmd/` | 程序代码（含各包测试 `*_test.go`——测试随代码入库，是质量与回归的依据，不进入部署包） |
+| `config.example.json`、`env.example.sh` | 配置与环境模板（真实配置与凭证永不入库） |
+| `scripts/` | 部署、开机自启与回归脚本 |
+| `docs/design*.md`、`docs/process.md`、`docs/vault-feasibility.md`、`docs/wol.md` | 设计、流程与专项指导文档 |
+| `docs/review/` | 历年审核与验收档案（按版本分目录：`v0.10/` `v1.1/` `v1.2/` `v1.3/` `v1.3.1/`） |
+| `docs/archive/` | 历史文档（旧版本验收清单与测试手册） |
+| `PROGRESS.md`、`TODO.md` | 进度、审核处置与拍板记录（过程留痕） |
+| `README.md`、`CLAUDE.md` | 使用文档与开发指引 |
+| `LICENSE` | MIT 许可证 |
+
+## 给开发者
+
+技术文档索引（README 面向使用者，设计与实现细节都在这里）：
+
+| 文档 | 内容 |
+|---|---|
+| [docs/design.md](docs/design.md) | 功能设计（含 Vault 加密体系、Phase 2 容器方案） |
+| [docs/vault-feasibility.md](docs/vault-feasibility.md) | 可行性实测（AX6 性能、CDN Range、URL 时效数据） |
+| [docs/process.md](docs/process.md) | 开发与审核流程（角色、铁律、六道闸门） |
+| [docs/review/](docs/review/) | 历次审核报告与验收报告归档（按版本分目录） |
+| [docs/archive/testing-manual-v1.2.0.md](docs/archive/testing-manual-v1.2.0.md) | v1.2.0 真机验收测试手册（历史文档） |
+
+---
+
+## 附录 A：各云盘凭证怎么拿
+
+| 网盘 | 要什么 | 怎么拿 |
+|---|---|---|
+| 天翼个人 / 家庭 | 手机号 + 密码 | 就是云盘 App 的登录账号密码 |
+| 移动云盘 | authorization 令牌 | 电脑浏览器登录移动云盘网页 → F12 开发者工具 → 网络请求头里找 `authorization` 字段，复制整串 Base64 |
+| 百度网盘 | `client_id` + `client_secret`（百度网盘开放平台应用）+ `refresh_token` | 在 pan.baidu.com/union 控制台申请应用：AppKey 填 `client_id`、SecretKey 填 `client_secret`（两者必填，缺失时百度挂载显示红色）；`refresh_token` 授权票据在 `/admin` 管理页粘贴更新，或点「开始授权」一键跳转百度登录换票（控制台「OAuth 授权回调页地址」填 `oob`）；百度不支持加密播放 |
+
+## 附录 B：播放器怎么连
+
+| 播放器 | 添加方式 |
+|---|---|
+| Nova Player（电视） | 设置 → 网络 → WebDAV → 地址 `http://<router-ip>:8088/<网盘name>/` → 输入账号密码 |
+| Infuse / 网易爆米花 / Kodi | 同上：新建 WebDAV/SMB 源时选 WebDAV，填地址与账号密码 |
+| 电脑浏览器 | 直接打开 `http://<router-ip>:8088/`，点目录浏览、点文件下载 |
+
+## 附录 C：命令行参数（完整清单）
+
+两个程序都有 `-h` 参数，随时可以看帮助。
+
+### mini-cloud（路由器上的主程序）
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-config 路径` | `config.json` | 配置文件路径 |
+| `-debug` | 关 | 调试日志：额外记录每个请求一行（谁访问、什么文件、成没成、传了多少字节）+ 每分钟一行内存占用 |
+| `-quiet` | 关 | 静默模式：只记警告和错误 |
+
+**日志档位**（同时给 `-debug` 和 `-quiet` 时，`-debug` 优先）：
+
+| 启动方式 | 记什么 |
+|---|---|
+| 不带参数 | 关键节点：启动、挂载、停止、出错 |
+| `-debug` | 最详细：上面全部 + 每个请求 + 内存观测 |
+| `-quiet` | 最安静：只有警告和错误 |
+
+所有日志都打到屏幕上（一行一条：时间、级别、消息、细节），启动命令里的 `>> mini-cloud.log` 就是把它们存进文件；网页 `/admin` 上的警告提示是另一条路，与日志开关无关。
+
+```bash
+# 默认（只记关键节点）
+/data/mini-cloud/mini-cloud-arm64 -config /data/mini-cloud/config/config.json
+
+# 排查卡顿/内存问题
+/data/mini-cloud/mini-cloud-arm64 -config /data/mini-cloud/config/config.json -debug
+
+# 长期运行（日志文件长得最慢）
+/data/mini-cloud/mini-cloud-arm64 -config /data/mini-cloud/config/config.json -quiet
+
+# 盯着日志看实时输出
+tail -f /data/mini-cloud/mini-cloud.log
+```
+
+### mcrypt.exe（Windows 加密工具）
+
+子命令制：`mcrypt.exe <子命令> <参数>`。加密解密都用同一把钥匙（`-key` 指向同一个 `vault.key`）。
+
+| 子命令 | 参数 | 说明 |
+|---|---|---|
+| `keygen` | `-key 路径`（默认 `vault.key`）、`-force` | 生成钥匙（**只做一次**；已存在会拒绝，`-force` 覆盖 = 旧加密文件全部解不开） |
+| `encrypt` | `-key 路径`、`-in 明文目录`、`-out 上传目录` | 加密文件夹（生成 `上传目录\_mc\`）；`-out` 不能放在 `-in` 里面 |
+| `decrypt` | `-key 路径`、`-in 加密目录`、`-out 明文目录` | 把加密目录（含 `_mc` 的目录）解回明文 |
+| `verify` | `-key 路径`、`-in 加密目录` | 校验加密目录是否完整、能否解开（不上传也能自检） |
+| `bench` | `-size MB`（默认 64） | 测本机加密速度（看看有没有硬件加速） |
+
+---
+
+## 变更记录
+
+### v1.3.1-beta (2026-12-16)
+
+- **新增** 远程开机（管理页「远程开机」卡片）：一键唤醒局域网电脑并选择本次启动的系统（WOL + GRUB 网络配置）；`wake.json` 与 `config.json` 同目录独立配置（真实 MAC / 菜单 ID 只存路由器），缺失/无效/etherwake 不可用时卡片自动隐藏、主功能零影响；点击后只记日志不回显结果；操作指导见 [docs/wol.md](docs/wol.md)
+- **修复** 日志与管理页时间显示 UTC 的问题：启动时读取设备时区（`/etc/TZ`、`/tmp/TZ`、`TZ` 环境变量）并应用
+- **改进** 网页移动端适配 + 标题行导航：五个页面补 viewport，标题行右侧放「管理 / 返回 / 返回主页」导航按钮；窄屏页边距收缩、触控区域加大、输入框 16px 防 iOS 聚焦放大（手机可正常操作远程开机）
+- **变更** 首页「管理」链接简化：管理页存在就显示（不再只在异常时显示）
+- **变更** 弃用 UPX 并改名 `mini-cloud-arm64`：AX6 `/data` 为 UBIFS 实时压缩，UPX 后反而占满自身大小；改用 `-ldflags="-s -w"` 去符号静态交叉编译（9,044,152 B），免解压、无兼容风险；部署脚本/自启脚本模板/文档同步
+- **测试** 远程开机外部代码审核 + 安全审核（无 HIGH/MEDIUM 发现）；真机验收 W01–W13 全部通过（报告 docs/review/v1.3.1/2026-12-05-v131-wake-acceptance.md 已定稿）；`go vet` + `go test -race` 全绿；最终版本真机连续运行多日正常
+
+### v1.3.0-beta (2026-11-25)
+
+- **新增** 单挂载启动隔离：一个云盘凭据失效/初始化失败不再拖垮全站——失败的挂载显示红色、其余照常服务；失败挂载在管理页仍可更新凭据（更新后提示「重启后生效」）
+- **新增** 首页状态红绿灯：挂载名文字颜色表达状态（正常黑 / 快到期黄 / 失效红），提示话全部移除；每 5 分钟自动健康检查（连续两次失败转红、恢复自动转正常）；全部正常时首页不显示「管理」链接；红色卡片不可点击
+- **新增** 百度凭证更新通道：删除源码内置公共凭据，`client_id`/`client_secret` 必填（百度网盘开放平台应用）；管理页粘贴 `refresh_token` 更新（验证不碰运行状态、失败零变化）
+- **新增** 百度一键授权：管理页「开始授权」→ 百度登录同意 → 复制授权码 + 地址栏网址回填 → 自动换票落盘（回调地址控制台填 `oob`）
+- **新增** 管理页「重启服务」按钮：原地重启（进程号不变、日志连续），免 SSH
+- **新增** 开机自启脚本模板（`scripts/initd-mini-cloud.sh` 纯 WebDAV / `scripts/initd-mini-cloud-mihello.sh` 另从云盘加密目录取示例应用 mihello）：手工 start 时每步状态实时显示在屏幕上、开机时后台执行并逐步骤写日志，哪步失败给原因和建议；操作约定见 `scripts/README.md`
+- **加固** 百度刷新链路：同挂载刷新单飞（并发共享一次上游请求）、换发的新票原子写回配置（防旧票重启作废）、失效分类（票作废=红+重新授权；网络/存储问题=红/黄提示）、失败限频防风暴、token 缓存纯缓存化 + 原子落盘
+- **测试** 外部审核三轮 + 安全审核闭环；真机验收全通过（一键授权、重启按钮、隔离回归、空闲内存 14 MB）
+
+### v1.2.0-beta (2026-11-21)
+
+- **新增** 容器自动发现（加密目录即传即用）：`vault.paths` 为容器根（只放目录），子目录各自持有 `_mc` 为独立加密单元——新增/删除/整块换新 ≤5 分钟自动生效，免配置免重启；容器下非单元路径一律「未找到」（404，不认识即不管）；上传中间态自愈（不崩溃、不泄露、传完自动完整）
+- **新增** 管理页体验：全部挂载状态卡（驱动告警 + Vault 告警双通道）；移动凭证标签动态显示剩余有效期/获取指引；过期文案「令牌已过期，请更新令牌」
+- **新增** 移动驱动启动健壮性：云主机发现失败不阻断启动（受限模式 + 管理页提示，凭证更新后自动恢复）
+- **加固**（外部审核四轮 20+ 条全闭环）：keygen 默认拒绝覆盖（`--force` 原子替换）；`vault.paths` 启动严格校验 + `max_streams` 天花板 4；清单路径规范校验（防死循环）；加密实际字节数校验；清单写入尺寸校验 + 原子写；主密钥入 .gitignore；`header_sha256` fail-closed；decrypt 路径/符号链接/交接点防护；配置语义错误不触发自愈回滚；**并发额度进程级共享**（解密流默认 3 / 天花板 4 + 清单解析并发 2 + 64 MiB 软上限前移）
+- **测试** 外部审核 4 轮 + 常驻复核多轮 + 端到端 9 场景全链路 + 真机验收全通过（跨挂载并发 C1–C4、自动发现、中间态、管理页、稳定性；AX6 硬件加速 A/B 实测 50×）
+
+### v1.1.0-beta (2026-11-19)
+
+- **新增** Vault 加密文件 WebDAV 还原播放（Phase 0+1）：MCF1 格式（AES-256-GCM 1 MiB 分块 + HKDF 密钥派生 + manifest 清单）；`cmd/mcrypt` 加密工具（Windows 版随版本交付）；虚拟目录树按原始文件名展示、`_mc` 密文对象 403 屏蔽；随机 Seek 块级按需解密（视频拖动只读 1–2 块）
+- **新增** 云盘上游取数层：签名 URL 自管（到期前 60s 主动换签 + 403 被动换签，**真机实测播放中途换签零中断**）；4 MiB 顺序读窗口缓冲；传输截断检测；客户端取消不触发重试（不白刷云盘 API）
+- **支持范围（PM 拍板）**：加密播放仅支持天翼 / 移动；百度挂载不启用 Vault（密文目录按普通目录可见）；全局并发解密流默认 3 路（可调）
+- **修复** 真机压测崩溃：内存预算缺陷（每流瞬时双份 12 MiB → 复用缓冲后 6 MiB）+ 64 MiB 内存软上限兜底，4 并发流下路由器不再被拖垮
+- **已知限制**：天翼家庭 CDN 单链接限速 ~50 Mbps，4K 高码率在天翼站必然卡顿（移动站 3×4K 共 225 Mbps 实测流畅）
+- **测试** 真机验收全通过（天翼/移动双站、3×4K 并发、3×720P 15 分钟跨签名刷新、内存峰值与回落观测）；外部审核 12+ 轮全闭环；`go test -race` 全绿
+
+### v0.10.0 (2026-11-17)
+
+- **新增** 凭证网页管理：浏览器访问 `/admin` 直接更新移动云盘 authorization，免 SSH。两阶段更新（联网验证 10s 超时 → 原子写配置 → 生效），任何一步失败零变化；配置文件原子写入（临时文件+落盘+改名）、写前自动备份（.bak）、写后权限 0600；剩余有效期不足 24 小时的凭证拒绝接收
+- **修复** 3 处现存转义缺陷：PROPFIND href 逐段百分号编码（中文/空格/`#`/`?` 文件名在严格客户端 404）、目录页文件名 HTML 转义（XSS）、根 PROPFIND 挂载名 XML 转义
+- **增强** 更新成功后立即清空该挂载的目录/链接缓存；401 自动刷新与网页更新互不覆盖（代次防护）；配置文件缺失时写回路径严格报错（不重建默认配置，防认证降级）；HTTP 服务增加读请求头超时
+- **新增** 部署脚本 `scripts/`：开发机一键编译+UPX+暂存（deploy-prepare.sh），路由器一键拉取+备份+重启+健康检查+失败自动回滚（deploy-router.sh，busybox ash 兼容）
+- **测试** 新增 40+ 用例（凭证两阶段更新、并发串行化、401×提交竞态、配置原子写/权限/备份/还原、转义），全部通过竞态检测；外部代码审核五轮通过
+
+### v0.9.2 (2026-10-05)
 
 - **变更** 移动云盘 authorization 过期后不再返回 500，改为显示空目录 + 提示名：
   - 新增 `HealthReporter` 可选接口，驱动可向上层报告健康提示
@@ -61,245 +331,20 @@ TV / Nova Player / 网易爆米花 / Infuse
   - 根导航页与根 PROPFIND 的显示名在过期时变为「移动云盘authorization已经过期，请更新」
   - 明确移动云盘 RCS token 约 30 天硬过期、服务端不接受过期后续期，需用户手动更新 `authorization`
 
-#### v0.9.1 (2026-08-21)
+## AI 辅助与外部审核
 
-- **修复** 移动云盘 token 过期后无法自动恢复的问题：
-  - `Init()` 的 401 自动刷新回调之前被放在缓存恢复块之后，存在有效缓存时提前 return 导致回调**从未注册**，运行时 401 无法自救；现已前置到任何 early return 之前
-  - `refreshToken()` 之前拒绝刷新已过期 token，现已改为过期也尝试刷新（由服务端决定是否接受）
-  - 缓存恢复时新增 config 与缓存 token 的过期时间比较，选择更晚（更新）的 token，解决「用户更新 config 但旧缓存覆盖新 token」的问题
-- **增强** `TokenState.ExpiresAt` 现在存储从 Authorization 真实提取的过期时间（之前是伪造的「30 天后」值）
-- **增强** 刷新失败从静默返回 nil 改为返回明确错误，便于调用方感知
+本项目的开发与审核过程有 AI 工具参与，如实说明如下：
 
-#### v0.5.1 (2026-07-22)
+| 角色 | 工具 | 参与内容 |
+|---|---|---|
+| 开发辅助 | Claude Code（Anthropic 的 AI 编程助手；本仓库使用期间后台模型为 DeepSeek） | 代码与文档的起草、修改、测试 |
+| 外部审核 | ChatGPT（OpenAI） | 设计评审、代码审核、安全审核、文档审阅；意见由项目维护者转交，逐条评估处置 |
 
-- **修复** 天翼家庭云 session 过期后无法恢复的问题：`refreshSession()` 现在同步更新个人云和家庭云 session key；API 重试上限 1 次防止无限递归
-- **增强** 天翼云 API 错误检测：新增 `FamilySessionKey`、`familySession` 等家庭云专用过期标志的检测
-- **增强** 家庭云诊断日志：配置了 `family_id` 但未获取到 familySessionKey 时输出警告
+所有 AI 产出（代码、文档、审核意见）均由项目维护者评估后决定采纳与否；最终实现、
+测试与发版责任由维护者承担。审核意见与处置记录见 [PROGRESS.md](PROGRESS.md)。
 
-## 快速开始
-
-### 配置文件
-
-```json
-{
-    "server": {
-        "listen": ":8088",
-        "username": "admin",
-        "password": "your_password"
-    },
-    "clouds": [
-        {
-            "name": "天翼个人",
-            "type": "tianyi",
-            "username": "手机号",
-            "password": "密码"
-        },
-        {
-            "name": "天翼家庭",
-            "type": "tianyi",
-            "username": "手机号",
-            "password": "密码",
-            "family_id": "家庭云ID"
-        },
-        {
-            "name": "移动云盘",
-            "type": "mobile",
-            "authorization": "Base64认证令牌"
-        },
-        {
-            "name": "百度网盘",
-            "type": "baidu",
-            "refresh_token": "从百度OAuth获取的refresh_token"
-        }
-    ]
-}
-```
-### 配置说明
-
-**`clouds` 数组非常灵活：**
-
-- **最少配 1 个，最多不限** — 按需选择云盘类型和数量，不需要全部配齐
-- **同名云盘可配多个** — 通过 `name` 区分，`name` 即 URL 路径前缀，各条目 `name` 必须唯一
-
-典型场景：
-
-```json
-// 只配一个天翼云盘
-"clouds": [
-    { "name": "天翼云", "type": "tianyi", "username": "...", "password": "..." }
-]
-
-// 天翼个人云 + 家庭云（同类型两个实例）
-"clouds": [
-    { "name": "天翼个人", "type": "tianyi", "username": "...", "password": "..." },
-    { "name": "天翼家庭", "type": "tianyi", "username": "...", "password": "...", "family_id": "..." }
-]
-
-// 混合：天翼 + 百度
-"clouds": [
-    { "name": "天翼云",  "type": "tianyi", "username": "...", "password": "..." },
-    { "name": "百度网盘", "type": "baidu",  "refresh_token": "..." }
-]
-```
-
-访问路径对应关系：
-
-| 配置 `name` | WebDAV 路径 |
-|------------|-------------|
-| `天翼个人` | `http://<IP>:8088/天翼个人/` |
-| `天翼家庭` | `http://<IP>:8088/天翼家庭/` |
-| `百度网盘` | `http://<IP>:8088/百度网盘/` |
-
-### 获取认证凭证
-
-- **天翼云盘**: 直接使用手机号+密码
-- **移动云盘**: 从 alist 或其他工具获取 `authorization` 令牌
-- **百度网盘**: 
-  1. 访问 [百度 OAuth 授权页](https://openapi.baidu.com/oauth/2.0/authorize?response_type=code&client_id=hq9yQ9w9kR4YHj1kyYafLygVocobh7Sf&redirect_uri=oob&scope=basic,netdisk)
-  2. 登录授权后获取 code
-  3. 用 code 换取 refresh_token（内置默认 client_id/secret，也可自行配置）
-
-### 运行
-
-```bash
-# 本地开发
-./mini-cloud -config config.json
-
-# 红米AX6路由器后台运行
-    cd /data/mini-cloud
-    ./mini-cloud-arm64-upx -config /data/mini-cloud/config/config.json \
-    >> /dev/null 2>&1 &
-
-# 调试模式
-./mini-cloud -config config.json -debug
-
-# 静默模式
-./mini-cloud -config config.json -quiet
-```
-
-### 命令行参数
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `-config` | `config.json` | 配置文件路径 |
-| `-debug` | `false` | 启用调试日志 |
-| `-quiet` | `false` | 静默模式（仅错误日志） |
-
-## WebDAV 访问
-
-### 客户端连接
-
-- **地址**: `http://<路由器IP>:8088/`
-- **认证**: Basic Auth（配置中设置的 username/password）
-- **根路径** `/`: 云盘列表（浏览器打开显示导航页）
-- **云盘路径** `/<云盘名称>/`: 如 `/天翼个人/视频/`
-
-### 支持的客户端
-
-已验证的设备/播放器：
-
-- 路由器红米AX6
-- 🎬 Nova Player
-- 🍿 网易爆米花 (VidxPlayer)
-- 🖥️ Edge 浏览器
-
-### 支持的 HTTP 方法
-
-- `OPTIONS` — WebDAV 能力发现
-- `PROPFIND` — 目录浏览
-- `GET` / `HEAD` — 文件下载（含 Range 断点续传）
-
-## 编译
-
-### 前置条件
-
-- Go 1.22+
-- 标准库即可，无外部依赖
-
-### 编译命令
-
-```bash
-# 本地编译
-go build -o mini-cloud .
-
-# ARM64 交叉编译（OpenWrt 路由器）
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o mini-cloud-arm64 .
-
-# UPX 压缩（约 35% 压缩率）
-upx --best -o mini-cloud-arm64-upx mini-cloud-arm64
-```
-
-编译产物大小：6.5MB → UPX 压缩后 2.3MB
-
-## 项目结构
-
-```
-mini-cloud/
-├── main.go                 # 入口：路由、认证、驱动加载
-├── config.json             # 配置文件
-├── go.mod                  # Go module (go 1.22)
-├── state/                  # Token 缓存目录（自动生成）
-├── drivers/
-│   ├── tianyi/             # 天翼云盘驱动
-│   │   ├── driver.go       # List / Link / 路径解析
-│   │   ├── api.go          # API 客户端、签名、加密
-│   │   ├── auth.go         # 登录、session 刷新
-│   │   └── types.go        # 数据结构
-│   ├── mobile/             # 移动云盘驱动
-│   │   ├── driver.go
-│   │   ├── api.go
-│   │   ├── auth.go
-│   │   └── types.go
-│   ├── baidu/              # 百度网盘驱动
-│   │   ├── driver.go       # 代理下载 + Range 支持
-│   │   ├── api.go          # API 客户端 + 401 自动刷新
-│   │   ├── auth.go         # OAuth2 token 刷新
-│   │   └── types.go
-│   └── local/              # 本地文件驱动（开发用）
-│       └── driver.go
-└── internal/
-    ├── auth/watcher.go     # Token 后台维护器（仅 OAuth2 驱动）
-    ├── conf/config.go      # 配置加载与验证
-    ├── driver/driver.go    # Driver 接口定义
-    ├── fs/
-    │   ├── cache.go        # 目录/链接缓存层
-    │   └── retry.go        # 失败重试层
-    ├── model/obj.go        # 数据模型
-    └── webdav/
-        ├── webdav.go       # WebDAV 协议处理
-        ├── prop.go         # PROPFIND XML 生成
-        └── xml.go          # XML 工具
-```
-
-## 设计决策
-
-### 为什么用 302 重定向而不是代理下载？
-
-天翼云盘和移动云盘的下载链接是 CDN 地址，带宽充足。302 重定向让客户端直连 CDN：
-- ✅ 不消耗路由器带宽/CPU
-- ✅ 利用 CDN 就近加速
-- ❌ 无法转发 Range 请求（CDN 自行处理）
-
-### 为什么百度网盘用代理下载？
-
-百度网盘 CDN 对非会员用户的 User-Agent 有严格校验，直接 302 会导致客户端收到限速或拒绝连接。代理下载可以：
-- 设置 `User-Agent: netdisk` 绕过限制
-- 转发客户端的 `Range` 头，支持视频拖动
-
-### 为什么不用统一的 Token 刷新？
-
-不同云盘的认证机制差异很大：
-- **百度**: OAuth2，access_token 有明确过期时间 → 适合主动刷新
-- **天翼**: Session 签名，过期不可预测 → 适合被动刷新（与 alist 一致）
-- **移动**: RCS token 约 30 天硬过期，服务端不接受过期后刷新（无法程序化续期）→ 过期后显示空目录 + 提示名，由用户手动更新 authorization
-
-## 已知限制
-
-- 百度网盘非会员用户高码率视频可能卡顿（百度 CDN 策略限制）
-- 不支持文件上传/修改（只读）
-- 天翼云盘频繁密码登录可能触发验证码（建议首次登录后保持 session）
-- 移动云盘 `authorization` 有效期约 30 天，过期后无法自动续期：挂载会显示为空目录、名称变为「移动云盘authorization已经过期，请更新」。届时需重新生成 authorization 并更新 `config.json`（并删除 `state/移动云盘_token.json` 后重启）
+---
 
 ## License
 
-MIT
+MIT，见 [LICENSE](LICENSE)。
