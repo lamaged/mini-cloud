@@ -140,7 +140,7 @@ func TestUpdateHappyPathOrder(t *testing.T) {
 	if len(*calls) != 1 || !strings.HasPrefix((*calls)[0], "persist:移动云盘") {
 		t.Errorf("persist calls = %v", *calls)
 	}
-	if !strings.Contains(rec.Body.String(), "有效期至 2026-12-16 12:00") {
+	if !strings.Contains(rec.Body.String(), "有效期到 2026-12-16 12:00") {
 		t.Errorf("success page should show expiry: %s", rec.Body.String())
 	}
 }
@@ -214,7 +214,7 @@ func TestCommitPlainErrorRollsBack(t *testing.T) {
 	if !rolledBack {
 		t.Error("rollback must be called when commit fails")
 	}
-	if !strings.Contains(rec.Body.String(), "配置已还原") {
+	if !strings.Contains(rec.Body.String(), "已恢复原设置") {
 		t.Errorf("expected rollback message, got: %s", rec.Body.String())
 	}
 }
@@ -231,7 +231,7 @@ func TestCommitPlainErrorRollbackFails(t *testing.T) {
 
 	rec := postUpdate(h, csrf, "移动云盘", "new-auth-token")
 	body := rec.Body.String()
-	if strings.Contains(body, "配置已还原") {
+	if strings.Contains(body, "已恢复原设置") {
 		t.Errorf("must not claim restored when rollback failed: %s", body)
 	}
 	if !strings.Contains(body, "回滚失败") || !strings.Contains(body, "请手工核对") {
@@ -248,7 +248,7 @@ func TestUpdateValidationFailureShortCircuits(t *testing.T) {
 	if rec.Code != http.StatusBadGateway {
 		t.Errorf("validation failure status = %d, want 502", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "验证失败") {
+	if !strings.Contains(rec.Body.String(), "验证未通过") {
 		t.Errorf("expected validation failure message, got: %s", rec.Body.String())
 	}
 	if fu.committed {
@@ -268,7 +268,7 @@ func TestUpdatePersistFailureShortCircuits(t *testing.T) {
 	if rec.Code != http.StatusInternalServerError {
 		t.Errorf("persist failure status = %d, want 500", rec.Code)
 	}
-	if !strings.Contains(rec.Body.String(), "写入配置文件失败") {
+	if !strings.Contains(rec.Body.String(), "保存失败") {
 		t.Errorf("expected persist failure message, got: %s", rec.Body.String())
 	}
 	if fu.committed {
@@ -304,7 +304,7 @@ func TestCSRFOneTime(t *testing.T) {
 	if second.Code != http.StatusBadRequest {
 		t.Errorf("token reuse status = %d, want 400", second.Code)
 	}
-	if !strings.Contains(second.Body.String(), "安全校验失败") {
+	if !strings.Contains(second.Body.String(), "请重新刷新页面") {
 		t.Errorf("token reuse should fail: %s", second.Body.String())
 	}
 }
@@ -351,7 +351,7 @@ func TestUpdateCommitPlainErrorNotSuccess(t *testing.T) {
 	if strings.Contains(body, "更新成功") {
 		t.Errorf("plain commit error must not show success, got: %s", body)
 	}
-	if !strings.Contains(body, "凭证生效失败") {
+	if !strings.Contains(body, "授权生效失败") {
 		t.Errorf("expected commit failure message, got: %s", body)
 	}
 }
@@ -568,7 +568,7 @@ func TestRestartService(t *testing.T) {
 	req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec2 := httptest.NewRecorder()
 	h.RestartService(rec2, req2)
-	if !strings.Contains(rec2.Body.String(), "安全校验失败") {
+	if !strings.Contains(rec2.Body.String(), "请重新刷新页面") {
 		t.Errorf("伪造 CSRF 应被拒绝: %s", rec2.Body.String())
 	}
 }

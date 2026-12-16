@@ -373,7 +373,7 @@ func TestCredentialFieldsDynamic(t *testing.T) {
 	d2 := New("移动云盘", auth30, t.TempDir())
 	d2.client.SetAuth(auth30, "13800000000", "")
 	f2 := d2.CredentialFields()[0]
-	if !strings.Contains(f2.Label, "有效期还有 30 天") {
+	if !strings.Contains(f2.Label, "还有 30 天到期") {
 		t.Errorf("30 天标签不符: %q", f2.Label)
 	}
 	// 12 小时 → 不足 1 天
@@ -381,12 +381,12 @@ func TestCredentialFieldsDynamic(t *testing.T) {
 	d3 := New("移动云盘", auth12h, t.TempDir())
 	d3.client.SetAuth(auth12h, "13800000000", "")
 	f3 := d3.CredentialFields()[0]
-	if !strings.Contains(f3.Label, "不足 1 天") {
+	if !strings.Contains(f3.Label, "不到 1 天") {
 		t.Errorf("12 小时标签不符: %q", f3.Label)
 	}
 	// 过期事实（Health）：AuthExpired 标记 + 文案
 	h := d.Health()
-	if !h.AuthExpired || h.Warning != "令牌已过期，请更新令牌" {
+	if !h.AuthExpired || h.Warning != "登录已过期，请重新授权" {
 		t.Errorf("过期事实不符: %+v", h)
 	}
 }

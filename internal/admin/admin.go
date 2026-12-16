@@ -144,7 +144,7 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.checkToken(r.PostFormValue("csrf")) {
-		h.render(w, http.StatusBadRequest, "", "安全校验失败，请返回管理页重试")
+		h.render(w, http.StatusBadRequest, "", "请重新刷新页面后重试")
 		return
 	}
 
@@ -168,7 +168,7 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if err := m.Update.ValidateCredential(ctx, values); err != nil {
 		// 502：验证涉及上游网络，无法区分「凭证无效」与「上游不可达」
-		h.render(w, http.StatusBadGateway, "", fmt.Sprintf("验证失败，未做任何修改：%v", err))
+		h.render(w, http.StatusBadGateway, "", fmt.Sprintf("验证未通过，没有改动任何设置：%v", err))
 		return
 	}
 	h.commitPhase(ctx, m, values, w)
@@ -179,7 +179,7 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) commitPhase(ctx context.Context, m *Mount, values map[string]string, w http.ResponseWriter) {
 	rollback, err := h.persist(ctx, m.Name, values)
 	if err != nil {
-		h.render(w, http.StatusInternalServerError, "", fmt.Sprintf("写入配置文件失败，未做任何修改：%v", err))
+		h.render(w, http.StatusInternalServerError, "", fmt.Sprintf("保存失败，设置未改动：%v", err))
 		return
 	}
 
@@ -195,11 +195,11 @@ func (h *Handler) commitPhase(ctx context.Context, m *Mount, values map[string]s
 		}
 		msg := "更新成功"
 		if exp, ok := values["__expiry"]; ok && exp != "" {
-			msg = fmt.Sprintf("更新成功，新凭证有效期至 %s", exp)
+			msg = fmt.Sprintf("更新成功，新授权有效期到 %s", exp)
 		}
 		// 更新 ≠ 恢复（D3）：挂载当前不可用时保持红色，提示重启后生效
 		if !m.Available {
-			msg += "；该挂载当前不可用，重启后生效"
+			msg += "；该网盘当前不可用，已保存，重启后生效"
 		}
 		h.render(w, http.StatusOK, msg, "")
 		return
@@ -208,16 +208,16 @@ func (h *Handler) commitPhase(ctx context.Context, m *Mount, values map[string]s
 	// 提交失败（凭证未生效）：回滚配置（I6，PM 拍板方案①）；
 	// 回滚失败必须如实告知（I8），不得假装已还原
 	if rollback == nil {
-		h.render(w, http.StatusInternalServerError, "", fmt.Sprintf("凭证生效失败：%v", err))
+		h.render(w, http.StatusInternalServerError, "", fmt.Sprintf("授权生效失败：%v", err))
 		return
 	}
 	if rbErr := rollback(); rbErr != nil {
 		slog.Error("回滚配置失败", "err", rbErr)
 		h.render(w, http.StatusInternalServerError, "",
-			fmt.Sprintf("凭证生效失败：%v；且配置回滚失败，请手工核对 config.json（.bak 仍保留）", err))
+			fmt.Sprintf("授权生效失败：%v；且回滚失败，请手工核对 config.json 文件（.bak 仍保留）", err))
 		return
 	}
-	h.render(w, http.StatusInternalServerError, "", fmt.Sprintf("凭证生效失败，配置已还原：%v", err))
+	h.render(w, http.StatusInternalServerError, "", fmt.Sprintf("授权生效失败，已恢复原设置：%v", err))
 }
 
 // OAuthStart 开始一键授权（POST /admin/oauth/start，批 2 §6.4）：
@@ -228,7 +228,7 @@ func (h *Handler) OAuthStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.checkToken(r.PostFormValue("csrf")) {
-		h.render(w, http.StatusBadRequest, "", "安全校验失败，请返回管理页重试")
+		h.render(w, http.StatusBadRequest, "", "请重新刷新页面后重试")
 		return
 	}
 	m := h.findMount(r.PostFormValue("mount"))
@@ -254,7 +254,7 @@ func (h *Handler) OAuthFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.checkToken(r.PostFormValue("csrf")) {
-		h.render(w, http.StatusBadRequest, "", "安全校验失败，请返回管理页重试")
+		h.render(w, http.StatusBadRequest, "", "请重新刷新页面后重试")
 		return
 	}
 	m := h.findMount(r.PostFormValue("mount"))
@@ -278,7 +278,7 @@ func (h *Handler) OAuthFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if state == "" {
-		h.renderOAuth(w, m.Name, "", "", "缺少防伪串（state）：请复制浏览器地址栏的完整网址一并粘贴")
+		h.renderOAuth(w, m.Name, "", "", "缺少防伪校验串：请复制浏览器地址栏的完整网址一并粘贴")
 		return
 	}
 
@@ -505,7 +505,7 @@ func (h *Handler) Wake(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.checkToken(r.PostFormValue("csrf")) {
-		h.render(w, http.StatusBadRequest, "", "安全校验失败，请返回管理页重试")
+		h.render(w, http.StatusBadRequest, "", "请重新刷新页面后重试")
 		return
 	}
 	if h.WakeAction == nil {
@@ -535,7 +535,7 @@ func (h *Handler) RestartService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.checkToken(r.PostFormValue("csrf")) {
-		h.render(w, http.StatusBadRequest, "", "安全校验失败，请返回管理页重试")
+		h.render(w, http.StatusBadRequest, "", "请重新刷新页面后重试")
 		return
 	}
 	if h.Restart == nil {

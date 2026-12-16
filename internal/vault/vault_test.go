@@ -765,7 +765,7 @@ func TestContainerReservedName(t *testing.T) {
 	if _, err := v.Link(context.Background(), "/backup/_mc/manifest.mcf"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("保留名文件 Link 应未找到，got %v", err)
 	}
-	if !strings.Contains(v.Warning(), "保留名") {
+	if !strings.Contains(v.Warning(), "旧版加密文件夹") {
 		t.Errorf("应告警提示迁移，got %q", v.Warning())
 	}
 }
@@ -985,7 +985,7 @@ func TestManifestSemBudgetTimeout(t *testing.T) {
 	}
 	// S3（RV-2026-11-20-05）：超时不得静默——①告警含"排队超时"；②lastScan 已缩短
 	//（1 分钟短重试生效，锁住不变量）
-	if w := v.Warning(); !strings.Contains(w, "排队超时") {
+	if w := v.Warning(); !strings.Contains(w, "加载超时") {
 		t.Errorf("超时应产生非空告警，got %q", w)
 	}
 	v.mu.RLock()

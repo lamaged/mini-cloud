@@ -89,26 +89,26 @@ func synthesizeStatusAt(now time.Time, initErr error, dh driver.DriverHealth, pr
 	if dh.AuthExpired {
 		msg := dh.Warning
 		if msg == "" {
-			msg = "凭据已失效"
+			msg = "授权已失效"
 		}
 		return statusUnavailable, msg
 	}
 	if dh.StorageFailed {
 		msg := dh.Warning
 		if msg == "" {
-			msg = "本地存储异常"
+			msg = "设备存储异常"
 		}
 		return statusUnavailable, msg
 	}
 	if probeFails >= 2 {
 		msg := probeMsg
 		if msg == "" {
-			msg = "健康检查连续失败"
+			msg = "多次连接失败"
 		}
 		return statusUnavailable, msg
 	}
 	if dh.ExpiresAt != nil && dh.ExpiresAt.Sub(now) < warnExpiryThreshold {
-		return statusWarning, fmt.Sprintf("凭据将在 %d 天后过期，请尽快更新", expiryDaysLeftAt(now, *dh.ExpiresAt))
+		return statusWarning, fmt.Sprintf("登录授权还有 %d 天到期，建议尽快更新", expiryDaysLeftAt(now, *dh.ExpiresAt))
 	}
 	if dh.Warning != "" {
 		return statusWarning, dh.Warning
@@ -192,15 +192,15 @@ func classifyProbeErr(err error) string {
 	var ue *url.Error
 	switch {
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
-		return "健康检查超时"
+		return "连接超时"
 	case errors.As(err, &ue) || errors.As(err, &ne):
-		return "网络不可达"
+		return "网络连接失败"
 	case errors.Is(err, driver.ErrUpstream):
-		return "上游云盘不可用"
+		return "网盘服务器暂不可用"
 	case errors.Is(err, os.ErrNotExist):
-		return "根目录不存在"
+		return "网盘根目录不存在"
 	default:
-		return "上游服务异常"
+		return "网盘服务异常"
 	}
 }
 
@@ -907,7 +907,7 @@ body{font-family:sans-serif;max-width:600px;margin:40px auto;padding:0 20px}
 @media (max-width:600px){body{margin:16px auto;padding:0 12px}.hdr h1{font-size:19px}.nav{padding:10px 14px}}
 </style></head><body>
 <div class="hdr"><h1>☁️ Mini Cloud WebDAV</h1>%s</div>
-<p>已配置 %d 个云盘：</p>
+<p>已接入 %d 个网盘：</p>
 `, nav, len(mounts))
 
 	for _, m := range mounts {

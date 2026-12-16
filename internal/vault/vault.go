@@ -221,7 +221,7 @@ func (v *Vault) scan(ctx context.Context, name string, initial bool) {
 		// P2（RV-2026-11-19-07）注：此分支**有意**粘滞（直接 setContainerWarning、
 		// 不经本轮 cwarns 重置）——容器 List 失败时无法验证问题是否已修复，
 		// 保留旧告警比清空更安全；下一次成功的扫描会经 defer 的 cwarns 机制自然清除。
-		v.setContainerWarning(name, fmt.Sprintf("容器扫描失败（%s）", err))
+		v.setContainerWarning(name, "加密文件夹读取失败，稍后自动重试")
 		return
 	}
 	// 容器告警为「本轮状态」：无新问题即清空（防旧警告残留，真机发现 2026-11-19）
@@ -251,7 +251,7 @@ func (v *Vault) scan(ctx context.Context, name string, initial bool) {
 		}
 	}
 	if len(dirs) > maxSubDirs {
-		cwarn(fmt.Sprintf("容器下子目录过多（%d > %d），跳过扫描", len(dirs), maxSubDirs))
+		cwarn(fmt.Sprintf("加密文件夹里子文件夹太多（超过 %d 个），无法显示", maxSubDirs))
 		return
 	}
 	v.pruneRoots(name, dirs)
@@ -261,7 +261,7 @@ func (v *Vault) scan(ctx context.Context, name string, initial bool) {
 	for _, d := range dirs {
 		if strings.HasPrefix(d, "_") {
 			// 保留名（旧结构 _mc 等）：屏蔽 + 告警（§5.1，防旧结构密文泄露）
-			cwarn(fmt.Sprintf("发现保留名目录 %q（旧结构？已屏蔽，请迁移到 <名字>/_mc）", d))
+			cwarn(fmt.Sprintf("检测到旧版加密文件夹「%s」，已隐藏，请新建一个文件夹，把「_mc」移动进去", d))
 			continue
 		}
 		if v.isDisabled() {
@@ -298,7 +298,7 @@ func (v *Vault) refreshRoot(ctx context.Context, cont, dir string) string {
 	// 判定：子目录里是否有 _mc（先 List 一层，避免把「无 _mc」误判为单元）
 	objs, err := v.raw.List(mctx, "/"+cont+"/"+dir)
 	if err != nil {
-		return fmt.Sprintf("子目录 %s 读取失败，跳过本轮（%s）", dir, err)
+		return fmt.Sprintf("文件夹「%s」读取失败，暂时跳过", dir)
 	}
 	hasMc := false
 	var subdirs []string
@@ -328,7 +328,7 @@ func (v *Vault) refreshRoot(ctx context.Context, cont, dir string) string {
 	case <-mctx.Done():
 		// 外部审核 2026-11-20 第四轮：超时不得静默——返回非空告警由上层记录
 		//（并触发短重试）；本分支不触碰树，旧树原样保留
-		return fmt.Sprintf("子目录 %s：manifest 解析排队超时，本轮未扫描（保留旧树，下次访问时重试）", dir)
+		return fmt.Sprintf("文件夹「%s」加密清单加载超时，稍后自动重试", dir)
 	}
 	link, err := v.raw.Link(mctx, manifestPath)
 	if err != nil {
@@ -340,7 +340,7 @@ func (v *Vault) refreshRoot(ctx context.Context, cont, dir string) string {
 		if !exists {
 			v.setRootTree(cont, dir, emptyRoot(cont, dir))
 		}
-		v.setRootWarning(cont, dir, fmt.Sprintf("manifest 不可读，%s", condStr(exists, "保留旧树，下周期重试", "虚拟视图为空目录")))
+		v.setRootWarning(cont, dir, fmt.Sprintf("加密清单读取失败，%s", condStr(exists, "保留上次结果", "暂时显示为空")))
 		return ""
 	}
 
@@ -363,7 +363,7 @@ func (v *Vault) refreshRoot(ctx context.Context, cont, dir string) string {
 			if !exists {
 				v.setRootTree(cont, dir, emptyRoot(cont, dir))
 			}
-			v.setRootWarning(cont, dir, fmt.Sprintf("manifest 读取失败，%s", condStr(exists, "保留旧树，下周期重试", "虚拟视图为空目录")))
+			v.setRootWarning(cont, dir, fmt.Sprintf("加密清单读取失败，%s", condStr(exists, "保留上次结果", "暂时显示为空")))
 			return ""
 		}
 		src = &rangeReadCloser{src: up}
@@ -378,14 +378,14 @@ func (v *Vault) refreshRoot(ctx context.Context, cont, dir string) string {
 	if err != nil {
 		// 清单损坏/校验失败：子根保留、虚拟树为空 + 警告（密文仍 403 屏蔽，§5.1）
 		v.setRootTree(cont, dir, emptyRoot(cont, dir))
-		v.setRootWarning(cont, dir, fmt.Sprintf("manifest 解密失败，虚拟视图为空目录（%s）", err))
+		v.setRootWarning(cont, dir, "加密清单校验失败，暂时无法显示文件")
 		return ""
 	}
 	// #3（外部审核 2026-11-20）：虚拟路径规范校验（fail-closed）——
 	// 相对路径等不规范条目会使 buildRoot 的 path.Dir 循环不收敛（死循环）
 	if perr := validateManifestPaths(m); perr != nil {
 		v.setRootTree(cont, dir, emptyRoot(cont, dir))
-		v.setRootWarning(cont, dir, fmt.Sprintf("manifest 含不规范路径，拒绝加载（%s）", perr))
+		v.setRootWarning(cont, dir, "加密清单内容异常，已拒绝加载")
 		return ""
 	}
 
@@ -394,7 +394,7 @@ func (v *Vault) refreshRoot(ctx context.Context, cont, dir string) string {
 	old, exists := v.containers[cont].roots[dir]
 	v.mu.RUnlock()
 	if exists && rawSize > maxHotManifest {
-		v.setRootWarning(cont, dir, fmt.Sprintf("manifest 过大（%d MiB > %d MiB），跳过热刷新，重启生效", rawSize>>20, maxHotManifest>>20))
+		v.setRootWarning(cont, dir, fmt.Sprintf("加密清单过大（%d MiB），重启服务后生效", rawSize>>20))
 		return ""
 	}
 	if exists && old.manifestSum == sum {
@@ -804,7 +804,7 @@ func (v *Vault) Link(ctx context.Context, reqPath string) (*model.Link, error) {
 		}
 		src = up
 	} else {
-		return nil, fmt.Errorf("vault: 上游既无数据流也无 URL: %s", objPath)
+		return nil, fmt.Errorf("网盘服务器未返回文件内容或下载地址: %s", objPath)
 	}
 
 	dr, err := OpenDecryptReader(src, v.master, fileID, headerSHA)

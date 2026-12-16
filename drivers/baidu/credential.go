@@ -32,11 +32,11 @@ type pendingCred struct {
 // CredentialFields 返回可更新的凭证字段（供管理页渲染表单）。
 // 标签按当前配置状态动态提示：应用凭据未配置 → 指引先补 config；未授权 → 引导粘贴。
 func (d *Driver) CredentialFields() []driver.CredentialField {
-	label := "refresh_token（授权票据，与 client_id/client_secret 配套）"
+	label := "refresh_token（与 client_id/client_secret 配套）"
 	if d.clientID == "" || d.clientSecret == "" {
-		label = "refresh_token（需先在 config.json 填写 client_id 与 client_secret，来自百度网盘开放平台应用）"
+		label = "refresh_token（需先在配置文件 config.json 填写 client_id 与 client_secret，对应百度开放平台应用的 AppKey 与 SecretKey）"
 	} else if d.getRefreshToken() == "" {
-		label = "refresh_token（尚未授权：粘贴授权票据后点更新）"
+		label = "refresh_token（尚未授权：粘贴后点更新，或点下方「一键授权」）"
 	}
 	return []driver.CredentialField{
 		{Key: "refresh_token", Label: label, Kind: "password"},
@@ -53,7 +53,7 @@ func (d *Driver) ValidateCredential(ctx context.Context, values map[string]strin
 		return fmt.Errorf("refresh_token 不能为空")
 	}
 	if d.clientID == "" || d.clientSecret == "" {
-		return fmt.Errorf("OAuth 应用凭据未配置：请先在 config.json 填写 client_id 与 client_secret（百度网盘开放平台应用）")
+		return fmt.Errorf("尚未配置应用凭据：请在配置文件 config.json 中填写 client_id 与 client_secret（对应百度开放平台应用的 AppKey 与 SecretKey）")
 	}
 
 	accessToken, newRefresh, expiresIn, err := d.client.exchangeToken(ctx, input, d.clientID, d.clientSecret)

@@ -132,7 +132,7 @@ func TestServeRootIndexColors(t *testing.T) {
 		t.Errorf("healthy/warning mounts should remain links: %s", body)
 	}
 	// 全部失败（A04）也要能看到每个挂载：名字仍在页面中
-	if !strings.Contains(body, "已配置 3 个云盘") {
+	if !strings.Contains(body, "已接入 3 个网盘") {
 		t.Errorf("expected configured count, got: %s", body)
 	}
 }
@@ -221,7 +221,7 @@ func TestAllDriversFailedStillServesDiagnostic(t *testing.T) {
 	rec := httptest.NewRecorder()
 	serveRootIndex(rec, mounts, true, nil)
 	body := rec.Body.String()
-	if !strings.Contains(body, "已配置 2 个云盘") {
+	if !strings.Contains(body, "已接入 2 个网盘") {
 		t.Errorf("diagnostic page should show configured mounts, got: %s", body)
 	}
 	if !strings.Contains(body, "移动云盘") || !strings.Contains(body, "百度网盘") {
@@ -458,8 +458,8 @@ func TestProbeErrorClassifiedNoSecret(t *testing.T) {
 	if strings.Contains(msg, "SECRET") {
 		t.Errorf("状态消息不得含凭据: %q", msg)
 	}
-	if msg != "网络不可达" {
-		t.Errorf("应为分类短语「网络不可达」, got %q", msg)
+	if msg != "网络连接失败" {
+		t.Errorf("应为分类短语「网络连接失败」, got %q", msg)
 	}
 
 	// 恢复后：转正常且消息清空
@@ -475,10 +475,10 @@ func TestClassifyProbeErr(t *testing.T) {
 		err  error
 		want string
 	}{
-		{context.DeadlineExceeded, "健康检查超时"},
-		{&url.Error{Op: "Get", URL: "https://x/", Err: errors.New("refused")}, "网络不可达"},
-		{fmt.Errorf("%w: 上游失败", driver.ErrUpstream), "上游云盘不可用"},
-		{fmt.Errorf("百度网盘 errno=2"), "上游服务异常"},
+		{context.DeadlineExceeded, "连接超时"},
+		{&url.Error{Op: "Get", URL: "https://x/", Err: errors.New("refused")}, "网络连接失败"},
+		{fmt.Errorf("%w: 上游失败", driver.ErrUpstream), "网盘服务器暂不可用"},
+		{fmt.Errorf("百度网盘 errno=2"), "网盘服务异常"},
 	}
 	for _, c := range cases {
 		if got := classifyProbeErr(c.err); got != c.want {

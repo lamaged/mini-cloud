@@ -23,7 +23,7 @@ import (
 // OAuthStart 生成一次性 state 并返回百度授权 URL
 func (d *Driver) OAuthStart() (string, error) {
 	if d.clientID == "" || d.clientSecret == "" {
-		return "", fmt.Errorf("OAuth 应用凭据未配置（config.json 需填写 client_id 与 client_secret）")
+		return "", fmt.Errorf("尚未配置应用凭据：请在配置文件 config.json 中填写 client_id 与 client_secret（对应百度开放平台应用的 AppKey 与 SecretKey）")
 	}
 	state, err := randomHex(16)
 	if err != nil {
@@ -59,7 +59,7 @@ func (d *Driver) OAuthStart() (string, error) {
 // 回填 values["__refresh_token"] 与 values["__expiry"]。
 func (d *Driver) OAuthExchange(ctx context.Context, state, code string, values map[string]string) error {
 	if state == "" || code == "" {
-		return fmt.Errorf("缺少授权 state 或 code（请粘贴浏览器回调后的完整网址）")
+		return fmt.Errorf("缺少授权码或防伪校验串（请粘贴浏览器回调后的完整网址）")
 	}
 
 	d.oauthMu.Lock()
@@ -71,7 +71,7 @@ func (d *Driver) OAuthExchange(ctx context.Context, state, code string, values m
 	delete(d.oauthStates, state) // 一次性消费（I5：防重放）
 	d.oauthMu.Unlock()
 	if time.Now().After(exp) {
-		return fmt.Errorf("授权状态已过期（10 分钟），请重新开始授权")
+		return fmt.Errorf("授权已超时（10 分钟有效），请重新发起授权")
 	}
 
 	access, finalRT, expiresIn, err := d.client.exchangeCode(ctx, code, d.clientID, d.clientSecret)

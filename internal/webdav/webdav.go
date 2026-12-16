@@ -309,7 +309,7 @@ func (h *Handler) serveDirHTML(w http.ResponseWriter, r *http.Request, reqPath s
 var dirHTMLTmpl = template.Must(template.New("dir").Parse(`<!DOCTYPE html>
 <html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Index of {{.Path}}</title>
+<title>文件列表：{{.Path}}</title>
 <style>
 body{font-family:sans-serif;max-width:800px;margin:20px auto;padding:0 15px}
 .hdr{display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid #ddd;padding-bottom:10px}
@@ -326,7 +326,7 @@ td{padding:6px 10px;border-bottom:1px solid #eee;overflow-wrap:anywhere}
 .time{color:#999;font-size:13px;white-space:nowrap}
 @media (max-width:600px){body{margin:12px auto;padding:0 10px}td{padding:8px 6px}}
 </style></head><body>
-<div class="hdr"><h1>Index of {{.Path}}</h1><a class="nav" href="/">返回主页</a></div>
+<div class="hdr"><h1>文件列表：{{.Path}}</h1><a class="nav" href="/">返回主页</a></div>
 <table>
 {{if .HasParent}}<tr><td><a class="dir" href="{{.Parent}}">..</a></td><td></td><td></td></tr>{{end}}
 {{range .Entries}}<tr><td><a class="{{if .IsDir}}dir{{else}}file{{end}}" href="{{.Href}}">{{.Name}}</a></td><td class="size">{{.Size}}</td><td class="time">{{.Time}}</td></tr>

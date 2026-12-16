@@ -74,7 +74,7 @@ func (d *Driver) Health() driver.DriverHealth {
 	h := driver.DriverHealth{}
 	if d.client.isExpired() {
 		h.AuthExpired = true
-		h.Warning = "令牌已过期，请更新令牌"
+		h.Warning = "登录已过期，请重新授权"
 	} else if _, _, _, expiration, err := d.client.parseAuthorization(); err == nil {
 		exp := time.UnixMilli(expiration)
 		h.ExpiresAt = &exp
@@ -94,7 +94,7 @@ func (d *Driver) Health() driver.DriverHealth {
 // Init 初始化：设置认证、发现主机、刷新 Token
 func (d *Driver) Init(ctx context.Context) error {
 	if d.authorization == "" {
-		return fmt.Errorf("移动云盘需要配置 authorization（Base64 编码的认证令牌）")
+		return fmt.Errorf("移动云盘尚未配置登录授权（authorization）")
 	}
 
 	// 设置 401 自动刷新回调（必须在任何 early return 之前，确保运行时安全网始终生效）
@@ -154,7 +154,7 @@ func (d *Driver) Init(ctx context.Context) error {
 	cancel()
 	if err != nil {
 		d.commitMu.Lock()
-		d.hostWarn = "移动云盘云主机发现失败（网络或授权问题），服务受限，请稍后重启或到 /admin 更新凭证"
+		d.hostWarn = "移动云盘连接失败（网络或授权问题），暂时无法访问；请稍后重启服务，或在下方重新授权"
 		d.commitMu.Unlock()
 		slog.Warn("移动云盘云主机发现失败，挂载按受限模式启动", "err", err)
 	}
@@ -287,10 +287,10 @@ func (d *Driver) resolveByWalk(ctx context.Context, parentID string, parts []str
 
 func (d *Driver) Link(ctx context.Context, filePath string) (*model.Link, error) {
 	if d.client.isExpired() {
-		return nil, fmt.Errorf("移动云盘 authorization 已过期，请更新 config.json")
+		return nil, fmt.Errorf("移动云盘登录授权已过期，请到管理页重新授权")
 	}
 	if d.client.getCloudHost() == "" {
-		return nil, fmt.Errorf("移动云盘云主机不可用（启动期发现失败），请到 /admin 更新凭证或稍后重启")
+		return nil, fmt.Errorf("移动云盘暂不可用（连接失败），请到管理页重新授权，或稍后重启服务")
 	}
 
 	parentPath := path.Dir(filePath)

@@ -21,15 +21,15 @@ import (
 // 标签按当前状态动态变化（PM 拍板 2026-11-19）：未过期显示剩余天数、已过期显示获取指引；
 // 渲染时现取（admin Mount.FieldsFunc），非启动时定死。
 func (d *Driver) CredentialFields() []driver.CredentialField {
-	label := "authorization"
+	label := "移动云盘登录授权（authorization）"
 	if d.client.isExpired() {
 		label = "authorization 已过期，可登录移动云盘网页后，用浏览器开发者工具获得"
 	} else if _, _, _, expiration, err := d.client.parseAuthorization(); err == nil {
 		remain := time.Duration(expiration-time.Now().UnixMilli()) * time.Millisecond
 		if remain < 24*time.Hour {
-			label = "authorization（有效期不足 1 天，请尽快更新）"
+			label = "移动云盘登录授权还有不到 1 天到期，请尽快更新"
 		} else {
-			label = fmt.Sprintf("authorization（有效期还有 %d 天）", (remain+24*time.Hour-1)/(24*time.Hour))
+			label = fmt.Sprintf("移动云盘登录授权还有 %d 天到期", (remain+24*time.Hour-1)/(24*time.Hour))
 		}
 	}
 	return []driver.CredentialField{

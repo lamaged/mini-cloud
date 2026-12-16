@@ -223,9 +223,9 @@ func (d *Driver) recordRefreshFailure(err error) {
 	defer d.healthMu.Unlock()
 	if classifyBaiduRefreshErr(err) {
 		d.authDead = true
-		d.warnText = "百度授权已失效，需要重新授权（管理页粘贴 refresh_token 或一键授权）"
+		d.warnText = "百度网盘授权已失效，请在下方重新授权（粘贴 refresh_token 或点「一键授权」）"
 	} else if !d.authDead && !d.storageBad {
-		d.warnText = "百度自动刷新失败，当前会话暂可用"
+		d.warnText = "百度网盘自动续期失败，当前会话暂可用"
 	}
 }
 
@@ -234,7 +234,7 @@ func (d *Driver) recordStorageFailure() {
 	d.healthMu.Lock()
 	defer d.healthMu.Unlock()
 	d.storageBad = true
-	d.warnText = "本地配置写入失败（存储异常），请检查路由器存储空间后重启重试"
+	d.warnText = "保存设置失败（设备存储异常），请检查路由器存储空间后重启重试"
 }
 
 // clearRefreshFailure 清除刷新失败事实（刷新成功 / 用户提交新凭证后）
@@ -278,10 +278,10 @@ func (d *Driver) Init(ctx context.Context) error {
 	})
 
 	if d.clientID == "" || d.clientSecret == "" {
-		return fmt.Errorf("百度网盘 OAuth 应用凭据未配置（config.json 需填写 client_id 与 client_secret，来自百度网盘开放平台应用）")
+		return fmt.Errorf("百度网盘尚未配置应用凭据：请在配置文件 config.json 中填写 client_id 与 client_secret（对应百度开放平台应用的 AppKey 与 SecretKey）")
 	}
 	if d.getRefreshToken() == "" {
-		return fmt.Errorf("百度网盘尚未授权（请在管理页粘贴 refresh_token 更新）")
+		return fmt.Errorf("百度网盘尚未授权：请在下方粘贴 refresh_token，或点「一键授权」")
 	}
 
 	token, err := LoadToken(d.name, d.stateDir)
