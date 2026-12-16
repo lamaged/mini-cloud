@@ -150,7 +150,7 @@ echo "==> 健康检查（进程存活 + 日志出现 Gateway 启动，轮询 15�
 if health_check "$NEW_PID"; then
     echo "==> 部署成功（PID $NEW_PID，日志确认启动）"
     grep 'version=' "$LOG" | tail -1
-    echo "==> UPX 后体积（铁律 10 观察项，记入 PROGRESS.md）: $(wc -c < "$INSTALL_DIR/$BINARY") 字节"
+    echo "==> 二进制体积（铁律 10 观察项，记入 PROGRESS.md；不用 UPX）: $(wc -c < "$INSTALL_DIR/$BINARY") 字节"
     exit 0
 fi
 

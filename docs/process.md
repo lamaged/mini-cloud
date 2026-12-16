@@ -24,7 +24,7 @@
 7. **架构禁区**：不改未加密路径的 302 行为；`TokenManager` / `HealthReporter` / `CredentialUpdater` 断言只针对原始驱动，包装层不得实现这些接口；`auth.StartWatcher` 只传 raw。
 8. **关键不变量**：凭据状态必须互斥锁保护（getter/setter 访问）；offset/size 全链路 int64；state token 文件名 = 挂载名；config 与缓存 token 冲突时取较新者。
 9. **密钥铁律**（Vault 上线后生效）：master key 永不传上网盘、必须离线备份；密钥丢失 = 数据不可恢复。
-10. **资源约束**：AX6 可用存储仅数 MB。代码必须精简，冗余功能绝对禁止；闸门⑤ 设备验收包含「二进制体积（UPX 后）」「运行内存」两项观察项，不做体积预期。
+10. **资源约束**：AX6 可用存储仅数 MB。代码必须精简，冗余功能绝对禁止；闸门⑤ 设备验收包含「二进制体积（`-ldflags="-s -w"` 去符号后，不用 UPX）」「运行内存」两项观察项，不做体积预期。
 
 ### 1.3 沟通协议（程序员 → PM）
 
@@ -85,10 +85,10 @@
 
 ### ⑤ 设备验收（AX6）
 
-- [ ] 交叉编译：`CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w"`（发版加 UPX）。
+- [ ] 交叉编译：`CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w"`（不用 UPX：AX6 /data 为 UBIFS 实时压缩，PM 拍板 2026-12-13）。
 - [ ] 部署前备份：旧二进制（保留为 `.prev`）、config.json、state/。
 - [ ] 按该功能验收标准逐项在真机验证（功能 + 性能 + 内存）。
-- [ ] 记录 UPX 后二进制体积并写入 PROGRESS.md（铁律 10）。
+- [ ] 记录二进制体积（`-s -w` 后原始体积，不用 UPX）并写入 PROGRESS.md（铁律 10）。
 - [ ] 记录空闲与 4 路并发下的进程 RSS 并写入 PROGRESS.md（铁律 10）。
 - [ ] 失败可回滚：换回旧二进制 + 备份 config，服务恢复原状。
 
@@ -108,6 +108,6 @@
 ## 5. 环境速查
 
 - x86 虚机：开发/测试机（局域网 IP `<dev-host>`，路由器视角），`source env.sh` 后使用 Go 1.24.5（env.sh 不入库，模板见 env.example.sh）。
-- UPX：位于开发机 `~/upx-5.2.1-amd64_linux`。
-- AX6：目标设备，静态交叉编译 + UPX 后部署；性能数据以 AX6 实测为准。部署方向：路由器作为 SSH 客户端主动连接开发机拉取产物（开发机不作为客户端登录路由器）。
+- UPX：已弃用（PM 拍板 2026-12-13：AX6 /data 为 UBIFS 实时压缩，不用 UPX 更省空间且免解压）；构建与验收均不使用。
+- AX6：目标设备，静态交叉编译（`-ldflags="-s -w"`，不用 UPX）后部署；性能数据以 AX6 实测为准。部署方向：路由器作为 SSH 客户端主动连接开发机拉取产物（开发机不作为客户端登录路由器）。
 - 两套 config：虚机用 local 驱动测试；路由器用真实云盘配置。均被 gitignore。
