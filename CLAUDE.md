@@ -8,9 +8,10 @@ Mini Cloud WebDAV 网关 —— 一个只读 WebDAV 桥接服务，将国内云�
 
 **开发环境是 x86 Ubuntu 虚机，真实运行设备是红米 AX6（OpenWrt ARM64）**：性能数据（AES-GCM、代理吞吐）必须以 AX6 实测为准；发版/真机验收必须用静态交叉编译（CGO_ENABLED=0）。
 
-**进行中的路线**（详见 [docs/design.md](docs/design.md) 与 [docs/design-v1.3.0.md](docs/design-v1.3.0.md)）：
+**进行中的路线**（详见 [docs/design.md](docs/design.md)、[docs/design-v1.3.0.md](docs/design-v1.3.0.md) 与 [docs/design-v1.3.1.md](docs/design-v1.3.1.md)）：
 - v1.2.0-beta：已真机验收，≥1 个月观察期（起点 2026-11-19）后升正式版；master 已按 PM 拍板回退冻结，开发继续在 feature 分支。
 - v1.3.0-beta：批 1（启动隔离 + 状态红绿灯 + 百度凭证通道）+ 批 2（一键授权 oob 手工回填 + 刷新链路加固 + 管理页重启服务）闸门①–⑤ 全通过、已打 tag；≥1 个月观察后升正式版；百度加密（D）仍单列后议。
+- v1.3.1-beta：远程开机（/admin 卡片 + wake.json）+ 设备时区 + 网页移动端适配 + 首页管理链接简化 + 弃用 UPX 改名 mini-cloud-arm64；闸门①–⑥ 全通过、已打 tag，进入 ≥1 个月观察期（起点 2026-12-16），独立观察、不影响 v1.3.0 观察期。
 
 开发与审核流程见 [docs/process.md](docs/process.md)：角色分工（PM 非程序员，对话用交易语言）、10 条铁律、沟通协议、审核闭环（外部审核员每功能审一次）、6 道闸门、回滚策略。每个功能必须先过设计评审再写代码；进度与审核意见留痕在 PROGRESS.md / TODO.md。
 
