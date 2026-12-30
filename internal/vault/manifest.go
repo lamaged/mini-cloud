@@ -1,16 +1,16 @@
 package vault
 
 import (
-	"path"
-	"strings"
-	"crypto/sha256"
 	"bytes"
 	"compress/gzip"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/json"
 	"fmt"
 	"io"
+	"path"
+	"strings"
 )
 
 // Entry manifest 文件条目：虚拟路径 → 加密对象（含一致性校验字段）
@@ -141,6 +141,27 @@ func ValidateVirtualPath(p string) error {
 // MaxManifestSize manifest 密文大小上限（资源约束：伪造超大清单不得撑爆路由器内存）
 const MaxManifestSize = 16 << 20 // 16 MiB（PM 拍板 2026-11-20：实测 KB 级清单，16 MiB 足够；原 32 MiB 下调）
 
+// manifestReadError 读取阶段失败（网络/超时/取消/截断/IO）。
+// 仅表示“没读下来”，不证明清单内容损坏；上层据此保留旧树（A 类）。
+type manifestReadError struct{ err error }
+
+func (e *manifestReadError) Error() string { return e.err.Error() }
+func (e *manifestReadError) Unwrap() error { return e.err }
+
+// manifestUnverifiedError 认证前失败（密文过短 / GCM 解密认证失败）。
+// 单凭此错误不能判定清单损坏：上层需结合对象完整性与版本一致性，确认后才归 B 类，否则归 A 类。
+type manifestUnverifiedError struct{ err error }
+
+func (e *manifestUnverifiedError) Error() string { return e.err.Error() }
+func (e *manifestUnverifiedError) Unwrap() error { return e.err }
+
+// manifestInvalidError 确认无效（16 MiB 大小上限、GCM 成功后的 gzip/解压/JSON/版本非法）。
+// 上层归 B 类（清空树）；但若同时存在传输失败/总长矛盾/强 ETag 冲突，按优先级先归 A 类。
+type manifestInvalidError struct{ err error }
+
+func (e *manifestInvalidError) Error() string { return e.err.Error() }
+func (e *manifestInvalidError) Unwrap() error { return e.err }
+
 // LoadManifest 解密并解析 manifest（认证失败返回 ErrAuth 包装错误）。
 // 读取总量受 MaxManifestSize 限制，解压后 JSON 再受同样限制（防 gzip 炸弹）。
 func LoadManifest(src io.Reader, key []byte) (*Manifest, error) {
@@ -151,42 +172,44 @@ func LoadManifest(src io.Reader, key []byte) (*Manifest, error) {
 // LoadManifestSum 同 LoadManifest，并返回解密后清单内容的 SHA-256 摘要与解压后原始大小
 // （Phase 2 I4：变更检测用——manifest 为随机 nonce 加密，密文哈希不可用；
 // 摘要取解压后 JSON 内容，免疫 gzip mtime/压缩级别差异）。
+// 错误按三类未导出类型区分（见 manifestReadError/manifestUnverifiedError/manifestInvalidError）。
 func LoadManifestSum(src io.Reader, key []byte) (*Manifest, [32]byte, int, error) {
 	var zero [32]byte
 	data, err := io.ReadAll(io.LimitReader(src, MaxManifestSize+1))
-	if err != nil {
-		return nil, zero, 0, fmt.Errorf("vault: manifest 读取失败: %w", err)
-	}
+	// P1：16 MiB 硬上限优先于读取错误与完整性核对（超限直接确认无效，不续读剩余数据）
 	if len(data) > MaxManifestSize {
-		return nil, zero, 0, fmt.Errorf("vault: manifest 超过大小上限 %d MiB", MaxManifestSize>>20)
+		return nil, zero, 0, &manifestInvalidError{err: fmt.Errorf("vault: manifest 超过大小上限 %d MiB", MaxManifestSize>>20)}
+	}
+	if err != nil {
+		return nil, zero, 0, &manifestReadError{err: fmt.Errorf("vault: manifest 读取失败: %w", err)}
 	}
 	if len(data) < 12+TagSize {
-		return nil, zero, 0, fmt.Errorf("vault: manifest 文件过短: %d", len(data))
+		return nil, zero, 0, &manifestUnverifiedError{err: fmt.Errorf("vault: manifest 文件过短: %d", len(data))}
 	}
 	plain, err := open(key, data[:12], data[12:], nil)
 	if err != nil {
-		return nil, zero, 0, fmt.Errorf("vault: manifest 解密失败: %w", err)
+		return nil, zero, 0, &manifestUnverifiedError{err: fmt.Errorf("vault: manifest 解密失败: %w", err)}
 	}
 	zr, err := gzip.NewReader(bytes.NewReader(plain))
 	if err != nil {
-		return nil, zero, 0, fmt.Errorf("vault: manifest gzip 解析失败: %w", err)
+		return nil, zero, 0, &manifestInvalidError{err: fmt.Errorf("vault: manifest gzip 解析失败: %w", err)}
 	}
 	defer zr.Close()
 	// 解压总量同样受限（gzip 炸弹防护）
 	limited := io.LimitReader(zr, MaxManifestSize+1)
 	raw, err := io.ReadAll(limited)
 	if err != nil {
-		return nil, zero, 0, fmt.Errorf("vault: manifest 解压失败: %w", err)
+		return nil, zero, 0, &manifestInvalidError{err: fmt.Errorf("vault: manifest 解压失败: %w", err)}
 	}
 	if len(raw) > MaxManifestSize {
-		return nil, zero, 0, fmt.Errorf("vault: manifest 解压后超过大小上限 %d MiB", MaxManifestSize>>20)
+		return nil, zero, 0, &manifestInvalidError{err: fmt.Errorf("vault: manifest 解压后超过大小上限 %d MiB", MaxManifestSize>>20)}
 	}
 	var m Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, zero, 0, fmt.Errorf("vault: manifest JSON 解析失败: %w", err)
+		return nil, zero, 0, &manifestInvalidError{err: fmt.Errorf("vault: manifest JSON 解析失败: %w", err)}
 	}
 	if m.V != 1 {
-		return nil, zero, 0, fmt.Errorf("vault: 不支持的 manifest 版本 %d", m.V)
+		return nil, zero, 0, &manifestInvalidError{err: fmt.Errorf("vault: 不支持的 manifest 版本 %d", m.V)}
 	}
 	return &m, sha256.Sum256(raw), len(raw), nil
 }

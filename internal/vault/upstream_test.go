@@ -1,10 +1,11 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"io"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"mini-cloud/internal/driver"
 	"mini-cloud/internal/model"
 )
 
@@ -69,18 +71,22 @@ func TestParseURLExpiry(t *testing.T) {
 
 // rangeCDN 模拟支持 Range 的 CDN
 type rangeCDN struct {
-	data          []byte
-	byPath        map[string][]byte // 按路径提供内容（manifest 与对象同服）
-	requests      atomic.Int32
-	serve200      bool // 模拟忽略 Range
-	fail403       atomic.Bool
-	recoverAfter1 atomic.Bool // 仅第一次 403，之后恢复正常（换签名恢复测试）
-	failNext      atomic.Bool // 下一次请求失败一次后恢复（缓冲中途 403 测试）
-	mismatchNext  atomic.Bool // 下一次请求 Content-Range 错位一次后恢复
-	truncateNext  atomic.Bool // 下一次 206 响应短 body（Content-Range 声称未到文件尾）一次
-	unknownTotal atomic.Bool // Content-Range 返回 bytes a-b/*（总额未知，P7）
-	shortWindow  atomic.Bool // 每次 206 只返回 ≤128 KiB 的合法短窗口（P9）
-	lastUA        atomic.Value // 最近一次请求的 User-Agent
+	data            []byte
+	byPath          map[string][]byte // 按路径提供内容（manifest 与对象同服）
+	requests        atomic.Int32
+	serve200        bool // 模拟忽略 Range
+	fail403         atomic.Bool
+	recoverAfter1   atomic.Bool  // 仅第一次 403，之后恢复正常（换签名恢复测试）
+	failNext        atomic.Bool  // 下一次请求失败一次后恢复（缓冲中途 403 测试）
+	mismatchNext    atomic.Bool  // 下一次请求 Content-Range 错位一次后恢复
+	truncateNext    atomic.Bool  // 下一次 206 响应短 body（Content-Range 声称未到文件尾）一次
+	truncateAlways  atomic.Bool  // 每次 206 响应都短 body（持久传输截断）
+	unknownTotal    atomic.Bool  // Content-Range 返回 bytes a-b/*（总额未知，P7）
+	shortWindow     atomic.Bool  // 每次 206 只返回 ≤128 KiB 的合法短窗口（P9）
+	etagVal         atomic.Value // string：206 响应 ETag（未设置/空 = 不发）
+	etagAfterFirst  atomic.Value // string：第 1 个请求之后改用该 ETag
+	totalAfterFirst atomic.Value // int64：第 1 个请求之后 Content-Range 总长改用该值
+	lastUA          atomic.Value // 最近一次请求的 User-Agent
 }
 
 func (c *rangeCDN) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -119,17 +125,35 @@ func (c *rangeCDN) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// P9 合法短窗口：先截短，再写头（头必须与实际发送一致）
 	if c.shortWindow.Load() && end-start+1 > 128<<10 {
-		end = start + (128<<10) - 1
+		end = start + (128 << 10) - 1
+	}
+	total := int64(len(c.data))
+	if reqNo > 1 {
+		if v := c.totalAfterFirst.Load(); v != nil {
+			total = v.(int64)
+		}
 	}
 	if c.mismatchNext.CompareAndSwap(true, false) {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start+1, end, len(c.data)))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start+1, end, total))
 	} else if c.unknownTotal.Load() {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/*", start, end))
 	} else {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(c.data)))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+	}
+	etag := ""
+	if v := c.etagVal.Load(); v != nil {
+		etag = v.(string)
+	}
+	if reqNo > 1 {
+		if v := c.etagAfterFirst.Load(); v != nil {
+			etag = v.(string)
+		}
+	}
+	if etag != "" {
+		w.Header().Set("ETag", etag)
 	}
 	w.WriteHeader(http.StatusPartialContent)
-	if c.truncateNext.CompareAndSwap(true, false) {
+	if c.truncateNext.CompareAndSwap(true, false) || c.truncateAlways.Load() {
 		// 传输截断：只写一半，但 Content-Range 声称完整
 		w.Write(c.data[start : start+(end-start)/2])
 		return
@@ -548,4 +572,230 @@ func TestUpstreamShortWindowContinuation(t *testing.T) {
 	if reqs := cdn.requests.Load() - before; reqs < 2 {
 		t.Errorf("应发生多次续拉请求，实际 %d", reqs)
 	}
+}
+
+// TestParseContentRange 严格解析 Content-Range 并校验边界：
+// 不能只检查起始偏移；end >= start，已知总长时 end < total，避免畸形头被当作完整性证据。
+func TestParseContentRange(t *testing.T) {
+	valid := []struct {
+		h                 string
+		start, end, total int64
+	}{
+		{"bytes 0-9/10", 0, 9, 10},
+		{"bytes 5-9/10", 5, 9, 10},
+		{"bytes 0-9/*", 0, 9, -1},
+		{"bytes 0-0/1", 0, 0, 1},
+		{" bytes 0-9/10 ", 0, 9, 10},
+	}
+	for _, tc := range valid {
+		s, e, total, ok := parseContentRange(tc.h)
+		if !ok || s != tc.start || e != tc.end || total != tc.total {
+			t.Errorf("parseContentRange(%q) = (%d,%d,%d,%v)，期望 (%d,%d,%d,true)",
+				tc.h, s, e, total, ok, tc.start, tc.end, tc.total)
+		}
+	}
+	invalid := []string{
+		"bytes 0-9/9",   // end >= total
+		"bytes 10-9/20", // end < start
+		"bytes -1-9/20", // 负起始
+		"bytes */10",    // 416 格式，不是 206
+		"bytes 0-9/10extra",
+		"bytes 0-9",
+		"Bytes 0-9/10",
+		"",
+	}
+	for _, h := range invalid {
+		if s, e, total, ok := parseContentRange(h); ok {
+			t.Errorf("parseContentRange(%q) 应失败，got (%d,%d,%d)", h, s, e, total)
+		}
+	}
+}
+
+func TestParseUnsatisfiedRange(t *testing.T) {
+	for _, tc := range []struct {
+		h     string
+		total int64
+		ok    bool
+	}{
+		{"bytes */123", 123, true},
+		{"bytes */0", 0, true},
+		{" bytes */10 ", 10, true},
+		{"bytes */x", 0, false},
+		{"bytes */*", 0, false},
+		{"bytes */-1", 0, false},
+		{"bytes 0-9/10", 0, false},
+		{"", 0, false},
+	} {
+		total, ok := parseUnsatisfiedRange(tc.h)
+		if ok != tc.ok || total != tc.total {
+			t.Errorf("parseUnsatisfiedRange(%q) = (%d,%v)，期望 (%d,%v)", tc.h, total, ok, tc.total, tc.ok)
+		}
+	}
+}
+
+// TestParseStrongETag 完整 HTTP ETag 语法：仅 DQUOTE *etagc DQUOTE 为有效强 ETag；
+// 弱 ETag / Last-Modified / 缺失 / 畸形一律不认可。
+func TestParseStrongETag(t *testing.T) {
+	for _, h := range []string{`"abc"`, `"!~"`, `""`, `"a\\b"`, `"汉字"`, ` "abc" `} {
+		if got, ok := parseStrongETag(h); !ok || got != strings.TrimSpace(h) {
+			t.Errorf("parseStrongETag(%q) 应认可，got (%q,%v)", h, got, ok)
+		}
+	}
+	for _, h := range []string{
+		`W/"abc"`, `w/"abc"`, `abc`, `"abc`, `abc"`, `"a b"`, `"a"b"`, `"a","b"`,
+		"\"a\x7fb\"", "\"a\x00b\"", "\"a\x1fb\"", "",
+	} {
+		if got, ok := parseStrongETag(h); ok {
+			t.Errorf("parseStrongETag(%q) 不应认可，got %q", h, got)
+		}
+	}
+}
+
+// TestUpstreamIntegritySnapshot 完整性快照：总长度/强 ETag/数据响应计数/冲突状态，
+// 只统计成功接收的 206 数据响应；快照一次性读取。
+func TestUpstreamIntegritySnapshot(t *testing.T) {
+	t.Run("single_no_etag", func(t *testing.T) {
+		data := make([]byte, 1000)
+		u, _, _ := newTestUpstream(t, data, "")
+		defer u.Close()
+		p := make([]byte, 100)
+		if _, err := u.ReadAt(p, 0); err != nil {
+			t.Fatal(err)
+		}
+		s := u.Integrity()
+		if !s.TotalKnown || s.Total != int64(len(data)) || s.DataResps != 1 || !s.VersionOK || s.Conflict {
+			t.Fatalf("快照不符: %+v", s)
+		}
+	})
+
+	t.Run("multi_same_strong_etag", func(t *testing.T) {
+		data := make([]byte, 300<<10)
+		for i := range data {
+			data[i] = byte(i % 13)
+		}
+		u, cdn, _ := newTestUpstream(t, data, "")
+		defer u.Close()
+		cdn.shortWindow.Store(true)
+		cdn.etagVal.Store(`"v1"`)
+		p := make([]byte, len(data))
+		n, err := u.ReadAt(p, 0)
+		if err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		if n != len(data) || !bytes.Equal(p, data) {
+			t.Fatalf("读取不符: n=%d err=%v", n, err)
+		}
+		s := u.Integrity()
+		if s.DataResps < 2 || !s.TotalKnown || s.Total != int64(len(data)) || !s.VersionOK || s.Conflict {
+			t.Fatalf("多响应同强 ETag 快照不符: %+v", s)
+		}
+	})
+
+	t.Run("multi_conflict_strong_etag", func(t *testing.T) {
+		data := make([]byte, 300<<10)
+		for i := range data {
+			data[i] = byte(i % 17)
+		}
+		u, cdn, _ := newTestUpstream(t, data, "")
+		defer u.Close()
+		cdn.shortWindow.Store(true)
+		cdn.etagVal.Store(`"v1"`)
+		cdn.etagAfterFirst.Store(`"v2"`) // 同长度、不同强 ETag
+		p := make([]byte, len(data))
+		n, err := u.ReadAt(p, 0)
+		if err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		if n != len(data) || !bytes.Equal(p, data) {
+			t.Fatalf("读取不符: n=%d err=%v", n, err)
+		}
+		s := u.Integrity()
+		if !s.Conflict || s.VersionOK || s.DataResps < 2 || s.Total != int64(len(data)) {
+			t.Fatalf("强 ETag 冲突快照不符: %+v", s)
+		}
+	})
+
+	t.Run("multi_weak_etag_unconfirmed", func(t *testing.T) {
+		data := make([]byte, 300<<10)
+		u, cdn, _ := newTestUpstream(t, data, "")
+		defer u.Close()
+		cdn.shortWindow.Store(true)
+		cdn.etagVal.Store(`W/"v1"`) // 弱 ETag 即使全相同也不得作为版本证明
+		p := make([]byte, len(data))
+		_, _ = u.ReadAt(p, 0)
+		s := u.Integrity()
+		if s.DataResps < 2 || s.Conflict || s.VersionOK {
+			t.Fatalf("弱 ETag 多响应应版本无法确认: %+v", s)
+		}
+	})
+
+	t.Run("failed_retry_not_counted", func(t *testing.T) {
+		data := make([]byte, 1000)
+		u, cdn, _ := newTestUpstream(t, data, "")
+		defer u.Close()
+		cdn.failNext.Store(true) // 第一次 403（错误响应，不计数据响应）
+		cdn.etagVal.Store(`"v1"`)
+		p := make([]byte, 100)
+		if _, err := u.ReadAt(p, 0); err != nil {
+			t.Fatal(err)
+		}
+		s := u.Integrity()
+		if s.DataResps != 1 || !s.VersionOK || s.Conflict {
+			t.Fatalf("失败/重试响应不应计入数据响应: %+v", s)
+		}
+	})
+
+	t.Run("total_conflict", func(t *testing.T) {
+		data := make([]byte, 300<<10)
+		u, cdn, _ := newTestUpstream(t, data, "")
+		defer u.Close()
+		cdn.shortWindow.Store(true)
+		cdn.totalAfterFirst.Store(int64(len(data) + 100)) // 第二次响应总长矛盾
+		p := make([]byte, len(data))
+		if _, err := u.ReadAt(p, 0); !errors.Is(err, driver.ErrUpstream) {
+			t.Fatalf("总长矛盾应按上游错误返回，got %v", err)
+		}
+		s := u.Integrity()
+		if !s.Conflict || s.TotalKnown != true || s.Total != int64(len(data)) {
+			t.Fatalf("总长矛盾快照不符: %+v", s)
+		}
+	})
+
+	t.Run("200_ignore_range_unreliable", func(t *testing.T) {
+		data := make([]byte, 1000)
+		u, cdn, _ := newTestUpstream(t, data, "")
+		defer u.Close()
+		cdn.serve200 = true
+		p := make([]byte, 100)
+		if _, err := u.ReadAt(p, 0); err != nil {
+			t.Fatal(err)
+		}
+		s := u.Integrity()
+		if s.TotalKnown || s.VersionOK || s.DataResps != 0 {
+			t.Fatalf("200 兜底路径应为总长未知/版本无法确认/不计数据响应: %+v", s)
+		}
+	})
+
+	t.Run("416_records_total_not_data_response", func(t *testing.T) {
+		data := make([]byte, 1000)
+		u, cdn, _ := newTestUpstream(t, data, "")
+		defer u.Close()
+		cdn.unknownTotal.Store(true)
+		p := make([]byte, 10)
+		if _, err := u.ReadAt(p, 0); err != nil {
+			t.Fatal(err)
+		}
+		s := u.Integrity()
+		if s.TotalKnown {
+			t.Fatalf("总额未知的 206 不应记录总长: %+v", s)
+		}
+		// 越界读 → 416 bytes */1000 → EOF，并记录总长；416 不计数据响应
+		if n, err := u.ReadAt(p, 1000); n != 0 || err != io.EOF {
+			t.Fatalf("416 应返回 EOF，got n=%d err=%v", n, err)
+		}
+		s = u.Integrity()
+		if !s.TotalKnown || s.Total != 1000 || s.DataResps != 1 || s.Conflict || !s.VersionOK {
+			t.Fatalf("416 后快照不符: %+v", s)
+		}
+	})
 }

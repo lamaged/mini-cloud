@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -91,6 +93,143 @@ type Upstream struct {
 	bufEnd   int64
 
 	closed bool
+
+	// 完整性核对状态（mu 保护；跨 refreshURL 重签保留）。
+	// 只统计成功接收并通过截断检查的 206 数据响应（416/丢弃重试/错误响应不计）。
+	total          int64
+	totalKnown     bool
+	dataResps      int
+	strongETag     string
+	strongETagSeen bool // 是否已见过有效强 ETag（强 ETag 可为 ""，不能用字符串判空）
+	etagInvalid    bool // 某个数据响应缺 ETag / 弱 ETag / 畸形
+	conflict       bool // 总长度矛盾或有效强 ETag 不一致
+	unreliable     bool // 走过 HTTP 200 忽略 Range 兜底路径（无可信总长/版本信息）
+}
+
+// upstreamIntegrity 一次清单读取的完整性快照（同一把锁内一次性拷贝）。
+type upstreamIntegrity struct {
+	Total      int64
+	TotalKnown bool
+	DataResps  int
+	VersionOK  bool // 版本可确认：单数据响应，或多响应全部提供相同有效强 ETag
+	Conflict   bool // 总长度矛盾或有效强 ETag 不一致
+}
+
+// Integrity 返回完整性状态快照：全部字段在同一把 mu 内读取，避免得到混合状态。
+func (u *Upstream) Integrity() upstreamIntegrity {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	s := upstreamIntegrity{
+		Total:      u.total,
+		TotalKnown: u.totalKnown,
+		DataResps:  u.dataResps,
+		Conflict:   u.conflict,
+	}
+	if u.unreliable {
+		s.VersionOK = false // 200 兜底路径无可信总长/版本信息（认证失败归 A 类）
+	} else if u.dataResps <= 1 {
+		s.VersionOK = true // 单数据响应不存在多 Range 拼接问题
+	} else {
+		s.VersionOK = !u.conflict && u.strongETagSeen && !u.etagInvalid
+	}
+	return s
+}
+
+var (
+	reContentRange            = regexp.MustCompile(`^bytes (\d+)-(\d+)/(\d+|\*)$`)
+	reContentRangeUnsatisfied = regexp.MustCompile(`^bytes \*/(\d+)$`)
+)
+
+// parseContentRange 严格解析 206 的 Content-Range 并校验边界：
+// start >= 0、end >= start；已知总长时 end < total。total=-1 表示总额未知。
+func parseContentRange(h string) (start, end, total int64, ok bool) {
+	m := reContentRange.FindStringSubmatch(strings.TrimSpace(h))
+	if m == nil {
+		return 0, 0, 0, false
+	}
+	var err1, err2 error
+	start, err1 = strconv.ParseInt(m[1], 10, 64)
+	end, err2 = strconv.ParseInt(m[2], 10, 64)
+	if err1 != nil || err2 != nil || start < 0 || end < start {
+		return 0, 0, 0, false
+	}
+	total = -1
+	if m[3] != "*" {
+		t, err := strconv.ParseInt(m[3], 10, 64)
+		if err != nil || t < 0 || end >= t {
+			return 0, 0, 0, false
+		}
+		total = t
+	}
+	return start, end, total, true
+}
+
+// parseUnsatisfiedRange 严格解析 416 的 Content-Range: bytes */total。
+func parseUnsatisfiedRange(h string) (int64, bool) {
+	m := reContentRangeUnsatisfied.FindStringSubmatch(strings.TrimSpace(h))
+	if m == nil {
+		return 0, false
+	}
+	t, err := strconv.ParseInt(m[1], 10, 64)
+	if err != nil || t < 0 {
+		return 0, false
+	}
+	return t, true
+}
+
+// parseStrongETag 按 RFC 9110 entity-tag 语法判断“有效强 ETag”：
+// 必须为 DQUOTE *etagc DQUOTE（不带 W/ 弱前缀；etagc = %x21 / %x23-7E / obs-text）。
+// 弱 ETag、Last-Modified、缺失或畸形值均返回 false（不作为版本证明）。
+func parseStrongETag(v string) (string, bool) {
+	v = strings.TrimSpace(v)
+	if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
+		return "", false
+	}
+	for i := 1; i < len(v)-1; i++ {
+		c := v[i]
+		if c == 0x21 || (c >= 0x23 && c <= 0x7E) || c >= 0x80 {
+			continue
+		}
+		return "", false
+	}
+	return v, true
+}
+
+// recordDataResponseLocked 记录一个成功接收并通过截断检查的 206 数据响应（调用方持 mu）。
+// 总长度矛盾立即按上游错误返回；有效强 ETag 不一致只记冲突标记（读取继续，
+// 以便最终成功解析时仍由上层按冲突而非内容结果处置——冲突优先于后续解析结果）。
+func (u *Upstream) recordDataResponseLocked(crTotal int64, etagHeader string) error {
+	if crTotal >= 0 {
+		if u.totalKnown && u.total != crTotal {
+			u.conflict = true
+			return fmt.Errorf("vault upstream: 对象总长度不一致（%d vs %d）: %w", u.total, crTotal, driver.ErrUpstream)
+		}
+		u.total = crTotal
+		u.totalKnown = true
+	}
+	u.dataResps++
+	if strong, ok := parseStrongETag(etagHeader); ok {
+		if !u.strongETagSeen {
+			u.strongETag = strong
+			u.strongETagSeen = true
+		} else if u.strongETag != strong {
+			u.conflict = true
+		}
+	} else {
+		u.etagInvalid = true
+	}
+	return nil
+}
+
+// recordTotalLocked 记录 416 给出的对象总长度（调用方持 mu）；矛盾按上游错误返回。
+func (u *Upstream) recordTotalLocked(total int64) error {
+	if u.totalKnown && u.total != total {
+		u.conflict = true
+		return fmt.Errorf("vault upstream: 对象总长度不一致（%d vs %d）: %w", u.total, total, driver.ErrUpstream)
+	}
+	u.total = total
+	u.totalKnown = true
+	return nil
 }
 
 // NewUpstream 获取对象的上游（raw.Link 取签名 URL）。
@@ -287,14 +426,12 @@ func (u *Upstream) doRange(ctx context.Context, p []byte, off int64, length int)
 
 	switch {
 	case resp.StatusCode == http.StatusPartialContent:
-		// 校验 Content-Range 与请求区间一致（I10：不符 → 失效重试）
+		// 严格校验 Content-Range（I10：不符 → 失效重试）：
+		// 解析失败或边界非法（end < start、已知总长时 end >= total 等）不得作为可信完整性证据。
 		cr := resp.Header.Get("Content-Range")
-		var crStart, crEnd, crTotal int64 = 0, 0, -1 // -1 = 总额未知（bytes a-b/*）
-		if _, err := fmt.Sscanf(cr, "bytes %d-%d/%d", &crStart, &crEnd, &crTotal); err != nil {
-			// P7：个别 CDN 返回「总额未知」——仅校验起点，跳过截断判定
-			if _, err2 := fmt.Sscanf(cr, "bytes %d-%d/*", &crStart, &crEnd); err2 != nil {
-				return 0, fmt.Errorf("vault upstream: Content-Range 解析失败 %q: %w", cr, driver.ErrUpstream)
-			}
+		crStart, crEnd, crTotal, ok := parseContentRange(cr)
+		if !ok {
+			return 0, fmt.Errorf("vault upstream: Content-Range 解析失败或边界非法 %q: %w", cr, driver.ErrUpstream)
 		}
 		if crStart != off {
 			return 0, fmt.Errorf("vault upstream: Content-Range 与请求区间不符: %q: %w", cr, driver.ErrUpstream)
@@ -339,8 +476,13 @@ func (u *Upstream) doRange(ctx context.Context, p []byte, off int64, length int)
 		if crTotal >= 0 && int64(n) < crEnd-crStart+1 {
 			return 0, fmt.Errorf("vault upstream: 传输截断（%d/%d）: %w", n, crEnd-crStart+1, driver.ErrUpstream)
 		}
-		// U2：无论顺序/随机都写入缓冲（随机读替换旧缓冲，后续顺序读自然延续）
+		// U2：无论顺序/随机都写入缓冲（随机读替换旧缓冲，后续顺序读自然延续）；
+		// 同一次持锁中记录完整性状态（总长/强 ETag/响应计数）。
 		u.mu.Lock()
+		if err := u.recordDataResponseLocked(crTotal, resp.Header.Get("ETag")); err != nil {
+			u.mu.Unlock()
+			return 0, err
+		}
 		u.buf = data
 		u.bufStart = off
 		u.bufEnd = off + int64(n)
@@ -359,8 +501,13 @@ func (u *Upstream) doRange(ctx context.Context, p []byte, off int64, length int)
 	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
 		// I2：off 恰等于（或超过）文件长度时按 io.ReaderAt 语义返回 EOF
 		// （服务端对 bytes=N- 且 N==size 返回 416，Content-Range: bytes */size）
-		var total int64
-		if _, err := fmt.Sscanf(resp.Header.Get("Content-Range"), "bytes */%d", &total); err == nil && off >= total {
+		if total, ok := parseUnsatisfiedRange(resp.Header.Get("Content-Range")); ok && off >= total {
+			u.mu.Lock()
+			err := u.recordTotalLocked(total)
+			u.mu.Unlock()
+			if err != nil {
+				return 0, err
+			}
 			return 0, io.EOF
 		}
 		return 0, errRangeInvalid
@@ -403,6 +550,10 @@ func (u *Upstream) discardServe(ctx context.Context, p []byte, off int64) (int, 
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("vault upstream: 丢弃请求状态 %d: %w", resp.StatusCode, driver.ErrUpstream)
 	}
+	// 200 忽略 Range 兜底路径：无可信总长度/版本信息，认证前失败不得判为清单损坏
+	u.mu.Lock()
+	u.unreliable = true
+	u.mu.Unlock()
 	if _, err := io.CopyN(io.Discard, resp.Body, off); err != nil {
 		return 0, fmt.Errorf("vault upstream: 丢弃失败: %v: %w", err, driver.ErrUpstream)
 	}

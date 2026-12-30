@@ -1,14 +1,17 @@
 package vault
 
 import (
-	"os"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
+	"os"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -70,11 +73,11 @@ type container struct {
 // root 一个子根的虚拟树（manifest 唯一来源）
 type root struct {
 	name        string
-	objBase     string                // 对象路径前缀（容器/子根，如 "backup/dir1"，Link 拼接用）
-	warning     string                // 子根告警（manifest 不可读/损坏等，接 /admin §5.2）
-	manifestSum [32]byte              // 解密后清单内容摘要（I4：变更检测，热刷新比对）
-	entries     map[string]Entry      // 虚拟文件路径（"/电影/a.mkv"）→ 条目
-	dirs        map[string]bool       // 虚拟目录集合（含 "/"）
+	objBase     string                 // 对象路径前缀（容器/子根，如 "backup/dir1"，Link 拼接用）
+	warning     string                 // 子根告警（manifest 不可读/损坏等，接 /admin §5.2）
+	manifestSum [32]byte               // 解密后清单内容摘要（I4：变更检测，热刷新比对）
+	entries     map[string]Entry       // 虚拟文件路径（"/电影/a.mkv"）→ 条目
+	dirs        map[string]bool        // 虚拟目录集合（含 "/"）
 	children    map[string][]model.Obj // 虚拟目录 → 直接子项（构建时排序，P15）
 }
 
@@ -341,10 +344,16 @@ func (v *Vault) refreshRoot(ctx context.Context, cont, dir string) string {
 			v.setRootTree(cont, dir, emptyRoot(cont, dir))
 		}
 		v.setRootWarning(cont, dir, fmt.Sprintf("加密清单读取失败，%s", condStr(exists, "保留上次结果", "暂时显示为空")))
+		slog.Warn("vault: 加密清单读取失败", "container", cont, "root", dir, "err", sanitizeLogErr(err))
 		return ""
 	}
 
-	var src io.ReadCloser
+	var (
+		src        io.ReadCloser
+		up         *Upstream
+		readerSz   int64
+		readerSzOK bool
+	)
 	switch {
 	case link.Reader != nil:
 		// 铁律 2（P11）：加密不支持百度——代理流非 ReaderAt 的驱动禁用整挂载 Vault
@@ -353,9 +362,18 @@ func (v *Vault) refreshRoot(ctx context.Context, cont, dir string) string {
 			v.disableVault()
 			return ""
 		}
+		// P3：只用能力接口取本地对象大小（不假设 io.ReadCloser 都有 Stat，
+		// 不复制 Reader、不增加缓存/预读）；取不到有效大小则完整性无法确认。
+		if st, ok := link.Reader.(interface{ Stat() (fs.FileInfo, error) }); ok {
+			if info, serr := st.Stat(); serr == nil && info != nil && info.Size() >= 0 {
+				readerSz = info.Size()
+				readerSzOK = true
+			}
+		}
 		src = link.Reader
 	case link.URL != "":
-		up, err := NewUpstreamWithLink(mctx, v.raw, manifestPath, link, httpClient)
+		var err error
+		up, err = NewUpstreamWithLink(mctx, v.raw, manifestPath, link, httpClient)
 		if err != nil {
 			v.mu.RLock()
 			_, exists := v.containers[cont].roots[dir]
@@ -364,6 +382,7 @@ func (v *Vault) refreshRoot(ctx context.Context, cont, dir string) string {
 				v.setRootTree(cont, dir, emptyRoot(cont, dir))
 			}
 			v.setRootWarning(cont, dir, fmt.Sprintf("加密清单读取失败，%s", condStr(exists, "保留上次结果", "暂时显示为空")))
+			slog.Warn("vault: 加密清单读取失败", "container", cont, "root", dir, "err", sanitizeLogErr(err))
 			return ""
 		}
 		src = &rangeReadCloser{src: up}
@@ -374,11 +393,82 @@ func (v *Vault) refreshRoot(ctx context.Context, cont, dir string) string {
 	}
 	defer src.Close()
 
-	m, sum, rawSize, err := LoadManifestSum(src, ManifestKey(v.master))
-	if err != nil {
-		// 清单损坏/校验失败：子根保留、虚拟树为空 + 警告（密文仍 403 屏蔽，§5.1）
-		v.setRootTree(cont, dir, emptyRoot(cont, dir))
-		v.setRootWarning(cont, dir, "加密清单校验失败，暂时无法显示文件")
+	// 计数 Reader 统计实际读到的密文字节数（完整性核对用）。
+	cr := &countingReader{r: src}
+	m, sum, rawSize, err := LoadManifestSum(cr, ManifestKey(v.master))
+	bytesRead := cr.n
+
+	// 来源完整性状态：
+	//   - URL 来源：Upstream 同一锁内一次性快照（总长/强 ETag/响应计数/冲突）
+	//   - 本地 Reader：Stat 能力接口大小 + 单文件句柄（无多响应拼接，版本视为可确认）
+	totalKnown, total := readerSzOK, readerSz
+	versionOK, conflict := true, false
+	if up != nil {
+		snap := up.Integrity()
+		totalKnown, total = snap.TotalKnown, snap.Total
+		versionOK, conflict = snap.VersionOK, snap.Conflict
+	}
+	sizeMismatch := totalKnown && bytesRead != total
+
+	// 处置优先级（docs/2026-12-30-vault-seek-empty-tree-analysis.md §6.2）：
+	//   ① >16 MiB 硬上限 → B；② 传输失败/总长矛盾/强 ETag 冲突/字节数≠已知总长 → A（优先于后续解析结果）；
+	//   ③ 无冲突且认证前失败（过短/GCM）：complete 才 B，否则 A；④ 无冲突且 GCM 成功后格式非法 → B；
+	//   ⑤ 成功且无冲突 → 采用新清单。
+	var readErr *manifestReadError
+	var unverifiedErr *manifestUnverifiedError
+	var invalidErr *manifestInvalidError
+	if bytesRead > MaxManifestSize || err != nil || conflict || sizeMismatch {
+		isB := false
+		logErr := err
+		switch {
+		case bytesRead > MaxManifestSize:
+			isB = true // ① 硬上限优先
+		case conflict || sizeMismatch || errors.As(err, &readErr):
+			isB = false // ② 优先于后续解析结果：保留旧树
+			if conflict || sizeMismatch {
+				if err != nil {
+					logErr = fmt.Errorf("对象完整性核对未通过（冲突=%v，已读=%d，总长=%d，总长已知=%v，版本可确认=%v）；内容错误：%v",
+						conflict, bytesRead, total, totalKnown, versionOK, err)
+				} else {
+					logErr = fmt.Errorf("对象完整性核对未通过（冲突=%v，已读=%d，总长=%d，总长已知=%v，版本可确认=%v）",
+						conflict, bytesRead, total, totalKnown, versionOK)
+				}
+			}
+		case errors.As(err, &unverifiedErr):
+			complete := totalKnown && bytesRead == total && versionOK && !conflict && !sizeMismatch
+			isB = complete
+			if !complete {
+				logErr = fmt.Errorf("完整性或对象版本无法确认（已读 %d，总长已知=%v，总长=%d，版本可确认=%v）：%w",
+					bytesRead, totalKnown, total, versionOK, err)
+			}
+		case errors.As(err, &invalidErr):
+			isB = true // ④ GCM 成功后格式非法
+		default:
+			isB = false // 未知错误类型：保守保留旧树
+		}
+		if isB {
+			// 确认无效/校验失败：沿用原逻辑清空树（子根保留，_mc 仍 403）
+			v.setRootTree(cont, dir, emptyRoot(cont, dir))
+			v.setRootWarning(cont, dir, "加密清单校验失败，暂时无法显示文件")
+			if logErr == nil {
+				logErr = fmt.Errorf("清单超过大小上限或校验失败（已读 %d）", bytesRead)
+			}
+			slog.Warn("vault: 加密清单校验失败", "container", cont, "root", dir, "err", sanitizeLogErr(logErr))
+		} else {
+			// 读取失败/完整性或版本无法确认：保留旧树（无旧树时建空树保 _mc 恒 403）
+			v.mu.RLock()
+			_, exists := v.containers[cont].roots[dir]
+			v.mu.RUnlock()
+			if !exists {
+				v.setRootTree(cont, dir, emptyRoot(cont, dir))
+			}
+			v.setRootWarning(cont, dir, fmt.Sprintf("加密清单读取失败，%s", condStr(exists, "保留上次结果", "暂时显示为空")))
+			if logErr == nil {
+				logErr = fmt.Errorf("对象完整性核对未通过（冲突=%v，已读=%d，总长=%d，总长已知=%v，版本可确认=%v）",
+					conflict, bytesRead, total, totalKnown, versionOK)
+			}
+			slog.Warn("vault: 加密清单读取失败", "container", cont, "root", dir, "err", sanitizeLogErr(logErr))
+		}
 		return ""
 	}
 	// #3（外部审核 2026-11-20）：虚拟路径规范校验（fail-closed）——
@@ -886,10 +976,44 @@ type readAtCloser struct {
 func (a *readAtCloser) ReadAt(p []byte, off int64) (int, error) { return a.r.ReadAt(p, off) }
 func (a *readAtCloser) Close() error                            { return a.c.Close() }
 
+// countingReader 统计实际读到的密文字节数（清单完整性核对用）。
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+var (
+	reLogURLAuth  = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s"']+@`)
+	reLogURLQuery = regexp.MustCompile(`\?[^\s"']*`)
+	reLogURLFrag  = regexp.MustCompile(`#[^\s"']*`)
+)
+
+// sanitizeLogErr WARN 日志用错误摘要脱敏限长（≤200 字符）：
+// 先去掉 URL 查询串/片段（签名参数），再去掉 URL 用户信息；不记录密钥/清单内容/密文。
+func sanitizeLogErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := err.Error()
+	s = reLogURLQuery.ReplaceAllString(s, "?<已脱敏>")
+	s = reLogURLFrag.ReplaceAllString(s, "#<已脱敏>")
+	s = reLogURLAuth.ReplaceAllString(s, "$1")
+	if r := []rune(s); len(r) > 200 {
+		s = string(r[:200]) + "…"
+	}
+	return s
+}
+
 // semDecryptReader 关闭时释放全局信号量（P16：重复 Close 幂等，只释放一次）
 type semDecryptReader struct {
 	*DecryptReader
-	sem      *streamSem
+	sem       *streamSem
 	closeOnce sync.Once
 }
 

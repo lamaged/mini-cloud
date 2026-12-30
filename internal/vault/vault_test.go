@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"math/rand"
 	"net/http/httptest"
 	"os"
 	"path"
@@ -20,10 +21,12 @@ import (
 
 // fakeRaw 内存假云盘：模拟 local 驱动（Link 返回 seekable 数据流）
 type fakeRaw struct {
-	files      map[string][]byte // 挂载内路径 → 内容
-	urlOnly    bool              // 模拟天翼/移动：Link 只返回 URL（302 模式）
-	urlOnlyURL string            // urlOnly 时返回的 URL（默认不可达域名；测试可指向拒绝端口加速）
-	streamOnly bool              // 模拟百度：Reader 不可 seek（P14）
+	files         map[string][]byte // 挂载内路径 → 内容
+	urlOnly       bool              // 模拟天翼/移动：Link 只返回 URL（302 模式）
+	urlOnlyURL    string            // urlOnly 时返回的 URL（默认不可达域名；测试可指向拒绝端口加速）
+	streamOnly    bool              // 模拟百度：Reader 不可 seek（P14）
+	statReader    bool              // Link 返回带 Stat() 能力的 Reader（P3 测试）
+	statSizeDelta int64             // statReader 时 Stat().Size() 报告值 = 实际长度 + delta
 }
 
 // onlyReader 只有 Read 没有 ReadAt（模拟百度代理流）
@@ -33,9 +36,8 @@ func (o *onlyReader) Read(p []byte) (int, error) { return o.r.Read(p) }
 
 // fakeRaw 字段补充（P14）
 
-
-func (f *fakeRaw) Name() string                          { return "local" }
-func (f *fakeRaw) Init(ctx context.Context) error        { return nil }
+func (f *fakeRaw) Name() string                   { return "local" }
+func (f *fakeRaw) Init(ctx context.Context) error { return nil }
 func (f *fakeRaw) List(ctx context.Context, p string) ([]model.Obj, error) {
 	p = path.Clean("/" + p)
 	prefix := p
@@ -89,6 +91,12 @@ func (f *fakeRaw) Link(ctx context.Context, p string) (*model.Link, error) {
 		// 百度代理流：只有 Read 无 ReadAt（P14）
 		return &model.Link{Reader: io.NopCloser(&onlyReader{r: bytes.NewReader(data)})}, nil
 	}
+	if f.statReader {
+		return &model.Link{Reader: &statMemReader{
+			Reader: bytes.NewReader(data),
+			size:   int64(len(data)) + f.statSizeDelta,
+		}}, nil
+	}
 	return &model.Link{Reader: &memReader{Reader: bytes.NewReader(data)}}, nil
 }
 
@@ -97,6 +105,17 @@ type memReader struct {
 }
 
 func (m *memReader) Close() error { return nil }
+
+// statMemReader 带 Stat() 能力接口的 Reader（模拟本地 *os.File，P3）
+type statMemReader struct {
+	*bytes.Reader
+	size int64
+}
+
+func (m *statMemReader) Close() error { return nil }
+func (m *statMemReader) Stat() (os.FileInfo, error) {
+	return &plainFileInfo{name: "stat", size: m.size}, nil
+}
 
 // buildTestVault 构造一个带 vault 根（backup）的假云盘 + 明文样本
 func buildTestVault(t *testing.T, withManifest bool) (*fakeRaw, []byte, []byte) {
@@ -116,7 +135,7 @@ func buildTestVault(t *testing.T, withManifest bool) (*fakeRaw, []byte, []byte) 
 
 	f := &fakeRaw{files: map[string][]byte{
 		"backup/dir1/" + ObjectPath(objID): objBuf.Bytes(),
-		"普通视频.mkv":                    []byte("normal-video-data"),
+		"普通视频.mkv":                         []byte("normal-video-data"),
 	}}
 
 	if withManifest {
@@ -280,8 +299,13 @@ func TestVaultURLOnlyDriverUnreadableManifest(t *testing.T) {
 	if len(objs) != 0 {
 		t.Errorf("manifest 不可读应显示空目录: %+v", objs)
 	}
-	if v.Warning() == "" {
-		t.Error("manifest 不可读应有告警")
+	// 首次扫描（无旧树）读取失败：告警必须是「读取失败，暂时显示为空」，不是「校验失败」
+	if w := v.Warning(); !strings.Contains(w, "加密清单读取失败") || !strings.Contains(w, "暂时显示为空") {
+		t.Errorf("manifest 不可读告警不符: %q", w)
+	}
+	// 空树仍保 vault 语义：_mc 恒 403
+	if _, err := v.List(context.Background(), "/backup/dir1/_mc"); !errors.Is(err, driver.ErrForbidden) {
+		t.Errorf("manifest 不可读时 _mc 仍应 403，got %v", err)
 	}
 }
 
@@ -314,7 +338,7 @@ func buildURLVault(t *testing.T, maxStreams int) (*Vault, *fakeURLDriver, *range
 	objKey := "backup/dir1/" + ObjectPath(objID)
 	cdn := &rangeCDN{byPath: map[string][]byte{
 		"/backup/dir1/_mc/manifest.mcf": mf.Bytes(),
-		"/" + objKey:              objBuf.Bytes(),
+		"/" + objKey:                    objBuf.Bytes(),
 	}}
 	ts := httptest.NewServer(cdn)
 	t.Cleanup(ts.Close)
@@ -405,7 +429,7 @@ func TestVaultBindingMismatch(t *testing.T) {
 	objKey := "backup/dir1/" + ObjectPath(objID)
 	cdn := &rangeCDN{byPath: map[string][]byte{
 		"/backup/dir1/_mc/manifest.mcf": mf.Bytes(),
-		"/" + objKey:              objBuf.Bytes(),
+		"/" + objKey:                    objBuf.Bytes(),
 	}}
 	ts := httptest.NewServer(cdn)
 	t.Cleanup(ts.Close)
@@ -583,7 +607,6 @@ func TestVaultStreamOnlyDriverSkipped(t *testing.T) {
 		t.Errorf("跳过的驱动不应产生告警，got %q", v.Warning())
 	}
 }
-
 
 // ============ Phase 2（§5.1 容器方案） ============
 
@@ -841,7 +864,6 @@ func TestContainerLazyScanTrigger(t *testing.T) {
 	}
 }
 
-
 // TestContainerWarningClears 告警为本轮状态：问题修复后下轮扫描自动清除（真机发现）
 func TestContainerWarningClears(t *testing.T) {
 	f, master, _ := buildTestVault(t, true)
@@ -993,5 +1015,462 @@ func TestManifestSemBudgetTimeout(t *testing.T) {
 	v.mu.RUnlock()
 	if !due {
 		t.Error("有告警的扫描应把下次触发提前到 1 分钟后（短重试未生效）")
+	}
+}
+
+// ============ 2026-12-30 清单读取失败保留旧树（审核方案 §6）测试 ============
+
+const testManifestPath = "/backup/dir1/_mc/manifest.mcf"
+
+// assertOldTreeIntact 旧虚拟树完整保留（可列出、可播放、_mc 仍 403）
+func assertOldTreeIntact(t *testing.T, v *Vault) {
+	t.Helper()
+	objs, err := v.List(context.Background(), "/backup/dir1/电影")
+	if err != nil || len(objs) != 1 || objs[0].Name != "a.mkv" || objs[0].IsDir {
+		t.Fatalf("旧树应完整保留（/电影/a.mkv），got err=%v objs=%+v", err, objs)
+	}
+	if _, err := v.List(context.Background(), "/backup/dir1/_mc"); !errors.Is(err, driver.ErrForbidden) {
+		t.Fatalf("_mc 仍应 403，got %v", err)
+	}
+}
+
+// assertTreeCleared 虚拟树按原安全逻辑清空（_mc 仍 403）
+func assertTreeCleared(t *testing.T, v *Vault) {
+	t.Helper()
+	objs, err := v.List(context.Background(), "/backup/dir1")
+	if err != nil || len(objs) != 0 {
+		t.Fatalf("虚拟树应清空，got err=%v objs=%+v", err, objs)
+	}
+	if _, err := v.List(context.Background(), "/backup/dir1/_mc"); !errors.Is(err, driver.ErrForbidden) {
+		t.Fatalf("_mc 仍应 403，got %v", err)
+	}
+}
+
+func assertReadFailKeptWarning(t *testing.T, v *Vault) {
+	t.Helper()
+	w := v.Warning()
+	if !strings.Contains(w, "加密清单读取失败") || !strings.Contains(w, "保留上次结果") {
+		t.Fatalf("告警应为读取失败且保留上次结果，got %q", w)
+	}
+	if strings.Contains(w, "校验失败") {
+		t.Fatalf("不得误报校验失败，got %q", w)
+	}
+}
+
+func assertCorruptWarning(t *testing.T, v *Vault) {
+	t.Helper()
+	if w := v.Warning(); !strings.Contains(w, "加密清单校验失败") {
+		t.Fatalf("告警应为校验失败，got %q", w)
+	}
+}
+
+func setCDNManifest(cdn *rangeCDN, data []byte) {
+	cdn.byPath[testManifestPath] = data
+}
+
+// buildLargeValidManifestBytes 构造一个合法的清单，其密文 >128 KiB（配合 CDN 短窗口触发多次 Range 响应）
+func buildLargeValidManifestBytes(t *testing.T, master []byte) []byte {
+	t.Helper()
+	rnd := rand.New(rand.NewSource(42))
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	randStr := func(n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = alphabet[rnd.Intn(len(alphabet))]
+		}
+		return string(b)
+	}
+	m := &Manifest{V: 1, Dirs: []string{"/d"}}
+	for i := 0; i < 3000; i++ {
+		name := randStr(64)
+		fid := randStr(26)
+		m.Files = append(m.Files, Entry{
+			Path: "/d/" + name + ".bin", Name: name + ".bin", Size: 123, MTime: 1,
+			FileID: fid, Obj: "_mc/o/aa/bb/" + fid + ".bin",
+			HeaderSHA256: strings.Repeat("0", 64), SHA256: strings.Repeat("0", 64),
+		})
+	}
+	var mf bytes.Buffer
+	if err := SaveManifest(&mf, ManifestKey(master), m); err != nil {
+		t.Fatal(err)
+	}
+	if mf.Len() <= 128<<10 {
+		t.Fatalf("测试构造的清单密文过小: %d B（需 >128 KiB）", mf.Len())
+	}
+	return mf.Bytes()
+}
+
+// sealedGarbageManifest 用正确清单密钥 GCM 加密“非 gzip 明文”：GCM 成功、gzip 失败。
+func sealedGarbageManifest(t *testing.T, master []byte, plainLen int) []byte {
+	t.Helper()
+	nonce := bytes.Repeat([]byte{0x11}, 12)
+	ct, err := seal(ManifestKey(master), nonce, bytes.Repeat([]byte{0xAB}, plainLen), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(append([]byte(nil), nonce...), ct...)
+}
+
+func testURLMaster() []byte { return bytes.Repeat([]byte{0x6B}, 32) }
+
+func TestVaultManifestReadFailureKeepsOldTree(t *testing.T) {
+	v, _, cdn, plain, _ := buildURLVault(t, 4)
+	defer v.Stop()
+	assertOldTreeIntact(t, v)
+
+	// 持续 403：换签名重试一次仍失败 → 读取失败（A 类）
+	cdn.fail403.Store(true)
+	v.scan(context.Background(), "backup", false)
+	assertOldTreeIntact(t, v)
+	assertReadFailKeptWarning(t, v)
+
+	// 恢复网络后，旧树的文件仍可正常播放
+	cdn.fail403.Store(false)
+	link, err := v.Link(context.Background(), "/backup/dir1/电影/a.mkv")
+	if err != nil {
+		t.Fatalf("旧树保留后 Link 应成功: %v", err)
+	}
+	got, err := io.ReadAll(link.Reader)
+	link.Reader.Close()
+	if err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("旧树文件内容不符: err=%v", err)
+	}
+}
+
+func TestVaultManifestTruncatedKeepsOldTree(t *testing.T) {
+	v, _, cdn, _, _ := buildURLVault(t, 4)
+	defer v.Stop()
+	assertOldTreeIntact(t, v)
+
+	cdn.truncateAlways.Store(true)
+	v.scan(context.Background(), "backup", false)
+	assertOldTreeIntact(t, v)
+	assertReadFailKeptWarning(t, v)
+}
+
+func TestVaultManifestTotalMismatchKeepsOldTree(t *testing.T) {
+	v, _, cdn, _, _ := buildURLVault(t, 4)
+	defer v.Stop()
+	assertOldTreeIntact(t, v)
+
+	// >128 KiB 对象 + 短窗口触发多响应；第二次响应总长与第一次矛盾 → 上游错误（A 类）
+	big := make([]byte, 200<<10)
+	setCDNManifest(cdn, big)
+	cdn.requests.Store(0) // 让序号从本次扫描开始（etag/total 序号按请求累计）
+	cdn.shortWindow.Store(true)
+	cdn.totalAfterFirst.Store(int64(len(big) + 100))
+	before := cdn.requests.Load()
+	v.scan(context.Background(), "backup", false)
+	if cdn.requests.Load()-before < 2 {
+		t.Fatal("测试应触发至少 2 次数据响应（总长矛盾前提）")
+	}
+	assertOldTreeIntact(t, v)
+	assertReadFailKeptWarning(t, v)
+}
+
+func TestVaultManifestCorruptClearsTree(t *testing.T) {
+	v, _, cdn, _, _ := buildURLVault(t, 4)
+	defer v.Stop()
+	assertOldTreeIntact(t, v)
+
+	// 完整长度的密文被篡改 → GCM 认证失败；单响应、总长一致、版本可确认 → B 类清空树
+	mf := append([]byte(nil), cdn.byPath[testManifestPath]...)
+	mf[len(mf)-1] ^= 0xFF
+	setCDNManifest(cdn, mf)
+	v.scan(context.Background(), "backup", false)
+	assertTreeCleared(t, v)
+	assertCorruptWarning(t, v)
+}
+
+func TestVaultManifestPostAuthInvalidClearsTree(t *testing.T) {
+	v, _, cdn, _, _ := buildURLVault(t, 4)
+	defer v.Stop()
+	assertOldTreeIntact(t, v)
+
+	// GCM 成功但 gzip 非法 → 确认内容无效 → B 类清空树
+	setCDNManifest(cdn, sealedGarbageManifest(t, testURLMaster(), 128))
+	v.scan(context.Background(), "backup", false)
+	assertTreeCleared(t, v)
+	assertCorruptWarning(t, v)
+}
+
+func TestVaultManifestVersionConflictPriority(t *testing.T) {
+	master := testURLMaster()
+
+	t.Run("conflict_and_gcm_ok_gzip_invalid_keeps_tree", func(t *testing.T) {
+		// 审核要求专项：不同有效强 ETag + GCM 成功 + gzip/JSON 非法 → 冲突优先于格式错误，仍保留旧树
+		v, _, cdn, _, _ := buildURLVault(t, 4)
+		defer v.Stop()
+		assertOldTreeIntact(t, v)
+		setCDNManifest(cdn, sealedGarbageManifest(t, master, 200<<10))
+		cdn.requests.Store(0)
+		cdn.shortWindow.Store(true)
+		cdn.etagVal.Store(`"v1"`)
+		cdn.etagAfterFirst.Store(`"v2"`)
+		v.scan(context.Background(), "backup", false)
+		assertOldTreeIntact(t, v)
+		assertReadFailKeptWarning(t, v)
+	})
+
+	t.Run("conflict_and_valid_manifest_rejects_install", func(t *testing.T) {
+		// 强 ETag 冲突 + GCM/gzip/JSON 全通过（合法清单）→ 仍拒绝安装新树，保留旧树
+		v, _, cdn, _, _ := buildURLVault(t, 4)
+		defer v.Stop()
+		assertOldTreeIntact(t, v)
+		setCDNManifest(cdn, buildLargeValidManifestBytes(t, master))
+		cdn.requests.Store(0)
+		cdn.shortWindow.Store(true)
+		cdn.etagVal.Store(`"v1"`)
+		cdn.etagAfterFirst.Store(`"v2"`)
+		v.scan(context.Background(), "backup", false)
+		assertOldTreeIntact(t, v)
+		assertReadFailKeptWarning(t, v)
+	})
+
+	t.Run("weak_etag_multi_gcm_fail_keeps_tree", func(t *testing.T) {
+		// 多响应、弱 ETag（即使相同）+ GCM 失败 → 版本无法确认 → A 类保留旧树
+		v, _, cdn, _, _ := buildURLVault(t, 4)
+		defer v.Stop()
+		assertOldTreeIntact(t, v)
+		blob := sealedGarbageManifest(t, master, 200<<10)
+		blob[len(blob)-1] ^= 0xFF // GCM 认证失败
+		setCDNManifest(cdn, blob)
+		cdn.shortWindow.Store(true)
+		cdn.etagVal.Store(`W/"v1"`)
+		v.scan(context.Background(), "backup", false)
+		assertOldTreeIntact(t, v)
+		assertReadFailKeptWarning(t, v)
+	})
+
+	t.Run("missing_etag_multi_valid_adopts", func(t *testing.T) {
+		// 多响应、无 ETag：版本无法确认，但 GCM/gzip/JSON 全部成功 → 正常采用新清单
+		v, _, cdn, _, _ := buildURLVault(t, 4)
+		defer v.Stop()
+		assertOldTreeIntact(t, v)
+		setCDNManifest(cdn, buildLargeValidManifestBytes(t, master))
+		cdn.shortWindow.Store(true) // 无 ETag 头（不设置 etagVal）
+		v.scan(context.Background(), "backup", false)
+		objs, err := v.List(context.Background(), "/backup/dir1")
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		foundD := false
+		for _, o := range objs {
+			if o.Name == "d" && o.IsDir {
+				foundD = true
+			}
+			if o.Name == "电影" {
+				t.Errorf("旧树应被新清单替换，仍见旧目录: %+v", objs)
+			}
+		}
+		if !foundD {
+			t.Fatalf("合法多响应无 ETag 清单应正常采用（应见新目录 d），got %+v", objs)
+		}
+		if w := v.Warning(); w != "" {
+			t.Errorf("成功采用不应留告警: %q", w)
+		}
+	})
+}
+
+func TestVaultManifestOversizePriority(t *testing.T) {
+	oldTimeout := manifestReadTimeout
+	manifestReadTimeout = 30 * time.Second // 16 MiB 读取在 -race 下可能超过默认 5s 预算
+	defer func() { manifestReadTimeout = oldTimeout }()
+	v, _, cdn, _, _ := buildURLVault(t, 4)
+	defer v.Stop()
+	assertOldTreeIntact(t, v)
+
+	// >16 MiB 硬上限 + 强 ETag 冲突同时存在：按优先级 ① 仍归 B 清空树；读取止步于 MaxManifestSize+1
+	setCDNManifest(cdn, make([]byte, MaxManifestSize+1))
+	cdn.requests.Store(0)
+	cdn.etagVal.Store(`"v1"`)
+	cdn.etagAfterFirst.Store(`"v2"`)
+	before := cdn.requests.Load()
+	v.scan(context.Background(), "backup", false)
+	if cdn.requests.Load()-before < 2 {
+		t.Fatal("测试应触发多次响应（超限 + 冲突前提）")
+	}
+	assertTreeCleared(t, v)
+	assertCorruptWarning(t, v)
+}
+
+func TestVaultStatReaderCompleteness(t *testing.T) {
+	flipManifest := func(f *fakeRaw) {
+		mf := append([]byte(nil), f.files["backup/dir1/_mc/manifest.mcf"]...)
+		mf[len(mf)-1] ^= 0xFF
+		f.files["backup/dir1/_mc/manifest.mcf"] = mf
+	}
+
+	t.Run("stat_ok_auth_fail_clears_tree", func(t *testing.T) {
+		f, master, _ := buildTestVault(t, true)
+		f.statReader = true // Stat().Size() 与实际字节数相等
+		v := newTestVault(t, f, master, 4)
+		defer v.Stop()
+		assertOldTreeIntact(t, v)
+		flipManifest(f)
+		v.scan(context.Background(), "backup", false)
+		assertTreeCleared(t, v)
+		assertCorruptWarning(t, v)
+	})
+
+	t.Run("stat_mismatch_auth_fail_keeps_tree", func(t *testing.T) {
+		f, master, _ := buildTestVault(t, true)
+		f.statReader = true
+		v := newTestVault(t, f, master, 4)
+		defer v.Stop()
+		assertOldTreeIntact(t, v)
+		flipManifest(f)
+		f.statSizeDelta = 1 // 实读字节数 != Stat 大小 → 完整性无法确认
+		v.scan(context.Background(), "backup", false)
+		assertOldTreeIntact(t, v)
+		assertReadFailKeptWarning(t, v)
+	})
+
+	t.Run("stat_mismatch_success_rejects_install", func(t *testing.T) {
+		f, master, _ := buildTestVault(t, true)
+		f.statReader = true
+		v := newTestVault(t, f, master, 4)
+		defer v.Stop()
+		assertOldTreeIntact(t, v)
+		f.statSizeDelta = 1 // 合法清单但大小核对不一致 → 拒绝安装，保留旧树
+		v.scan(context.Background(), "backup", false)
+		assertOldTreeIntact(t, v)
+		assertReadFailKeptWarning(t, v)
+	})
+
+	t.Run("no_stat_capability_auth_fail_keeps_tree", func(t *testing.T) {
+		f, master, _ := buildTestVault(t, true)
+		v := newTestVault(t, f, master, 4) // memReader 无 Stat()
+		defer v.Stop()
+		assertOldTreeIntact(t, v)
+		flipManifest(f)
+		v.scan(context.Background(), "backup", false)
+		assertOldTreeIntact(t, v)
+		assertReadFailKeptWarning(t, v)
+	})
+}
+
+func TestVaultFirstScanFailureKinds(t *testing.T) {
+	t.Run("first_scan_corrupt_stat_ok_clears_tree", func(t *testing.T) {
+		f, master, _ := buildTestVault(t, true)
+		f.statReader = true
+		mf := append([]byte(nil), f.files["backup/dir1/_mc/manifest.mcf"]...)
+		mf[len(mf)-1] ^= 0xFF
+		f.files["backup/dir1/_mc/manifest.mcf"] = mf
+		v := newTestVault(t, f, master, 4)
+		defer v.Stop()
+		assertTreeCleared(t, v)
+		assertCorruptWarning(t, v)
+	})
+
+	t.Run("first_scan_no_stat_unverified_keeps_empty_with_read_warning", func(t *testing.T) {
+		f, master, _ := buildTestVault(t, true)
+		f.files["backup/dir1/_mc/manifest.mcf"] = []byte("garbage-not-a-manifest")
+		v := newTestVault(t, f, master, 4)
+		defer v.Stop()
+		assertTreeCleared(t, v)
+		if w := v.Warning(); !strings.Contains(w, "加密清单读取失败") || !strings.Contains(w, "暂时显示为空") {
+			t.Fatalf("首次扫描无 Stat 认证前失败应为读取失败告警，got %q", w)
+		}
+	})
+}
+
+// fillReader 先输出 n 个零字节，然后返回 err；用于上限优先测试（LimitReader 不应再触发后续读）
+type fillReader struct {
+	remaining int
+	err       error
+}
+
+func (r *fillReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, r.err
+	}
+	n := len(p)
+	if n > r.remaining {
+		n = r.remaining
+	}
+	for i := 0; i < n; i++ {
+		p[i] = 0
+	}
+	r.remaining -= n
+	return n, nil
+}
+
+func TestLoadManifestSumErrorKinds(t *testing.T) {
+	// 读取错误 → manifestReadError
+	if _, _, _, err := LoadManifestSum(&fillReader{remaining: 0, err: errors.New("boom")}, nil); err == nil {
+		t.Fatal("应返回读取错误")
+	} else {
+		var e *manifestReadError
+		if !errors.As(err, &e) {
+			t.Fatalf("应为 manifestReadError，got %T %v", err, err)
+		}
+	}
+
+	// 密文过短 → manifestUnverifiedError
+	if _, _, _, err := LoadManifestSum(bytes.NewReader([]byte("short")), nil); err == nil {
+		t.Fatal("应返回过短错误")
+	} else {
+		var e *manifestUnverifiedError
+		if !errors.As(err, &e) {
+			t.Fatalf("应为 manifestUnverifiedError，got %T %v", err, err)
+		}
+	}
+
+	// GCM 认证失败 → manifestUnverifiedError
+	bad := sealedGarbageManifest(t, testURLMaster(), 100)
+	bad[len(bad)-1] ^= 0xFF
+	if _, _, _, err := LoadManifestSum(bytes.NewReader(bad), ManifestKey(testURLMaster())); err == nil {
+		t.Fatal("应返回解密失败")
+	} else {
+		var e *manifestUnverifiedError
+		if !errors.As(err, &e) {
+			t.Fatalf("应为 manifestUnverifiedError，got %T %v", err, err)
+		}
+	}
+
+	// GCM 成功但 gzip 非法 → manifestInvalidError
+	if _, _, _, err := LoadManifestSum(bytes.NewReader(sealedGarbageManifest(t, testURLMaster(), 100)), ManifestKey(testURLMaster())); err == nil {
+		t.Fatal("应返回 gzip 解析失败")
+	} else {
+		var e *manifestInvalidError
+		if !errors.As(err, &e) {
+			t.Fatalf("应为 manifestInvalidError，got %T %v", err, err)
+		}
+	}
+
+	// P1：>16 MiB 上限优先（后续读取错误不再触发），且读取停在 MaxManifestSize+1
+	fr := &fillReader{remaining: MaxManifestSize + 100, err: errors.New("later")}
+	cr := &countingReader{r: fr}
+	if _, _, _, err := LoadManifestSum(cr, nil); err == nil {
+		t.Fatal("应返回超限错误")
+	} else {
+		var e *manifestInvalidError
+		if !errors.As(err, &e) {
+			t.Fatalf("超限应为 manifestInvalidError，got %T %v", err, err)
+		}
+	}
+	if cr.n != MaxManifestSize+1 {
+		t.Fatalf("超限读取应止步于 MaxManifestSize+1，实际 %d", cr.n)
+	}
+}
+
+func TestSanitizeLogErr(t *testing.T) {
+	long := strings.Repeat("长", 250)
+	err := errors.New(`Get "https://user:pass@cdn.example.com/p?Signature=secret&Expires=123#frag": ` + long)
+	got := sanitizeLogErr(err)
+	for _, bad := range []string{"user:pass", "Signature=secret", "Expires=123", "frag"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("脱敏后不应含 %q: %s", bad, got)
+		}
+	}
+	if !strings.Contains(got, "https://cdn.example.com/p?<已脱敏>") {
+		t.Errorf("URL 主体应保留且查询串已脱敏: %s", got)
+	}
+	if len([]rune(got)) > 201 {
+		t.Errorf("脱敏后应限长 ≤200 字符（+省略号），实际 %d", len([]rune(got)))
+	}
+	if sanitizeLogErr(nil) != "" {
+		t.Error("nil 错误应返回空串")
 	}
 }
