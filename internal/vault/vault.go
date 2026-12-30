@@ -476,6 +476,8 @@ func (v *Vault) refreshRoot(ctx context.Context, cont, dir string) string {
 	if perr := validateManifestPaths(m); perr != nil {
 		v.setRootTree(cont, dir, emptyRoot(cont, dir))
 		v.setRootWarning(cont, dir, "加密清单内容异常，已拒绝加载")
+		// B 类确认无效：记固定摘要（不记录 perr.Error()，避免把清单原始路径写入日志）
+		slog.Warn("vault: 加密清单校验失败", "container", cont, "root", dir, "err", "清单路径校验失败")
 		return ""
 	}
 

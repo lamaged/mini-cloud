@@ -436,6 +436,12 @@ func (u *Upstream) doRange(ctx context.Context, p []byte, off int64, length int)
 		if crStart != off {
 			return 0, fmt.Errorf("vault upstream: Content-Range 与请求区间不符: %q: %w", cr, driver.ErrUpstream)
 		}
+		// 响应声明的区间不得超过本次请求区间（合法短窗口仅允许更短）：
+		// crEnd-crStart+1 ≤ length ⇔ crEnd-crStart < length
+		if crEnd-crStart >= int64(length) {
+			return 0, fmt.Errorf("vault upstream: Content-Range 区间超出请求范围（请求长 %d）: %q: %w",
+				length, cr, driver.ErrUpstream)
+		}
 		// A（RV-2026-11-18-01）：直接读入复用窗口缓冲，消除 io.ReadAll 中转的
 		// old+new 双份瞬时峰值（约 7 MiB/流，真机 4 并发流曾致内存耗尽崩溃）。
 		// 不变式：填充前先将 bufStart/bufEnd 置 0 使缓冲不可读；填充完成后持锁
@@ -471,10 +477,11 @@ func (u *Upstream) doRange(ctx context.Context, p []byte, off int64, length int)
 			}
 		}
 		data = data[:n]
-		// I1：实际收到的字节数少于 Content-Range 声称的区间长度 = 传输截断——
-		// 必须换签名重试，不得误报文件损坏（总额未知时跳过判定，P7）
-		if crTotal >= 0 && int64(n) < crEnd-crStart+1 {
-			return 0, fmt.Errorf("vault upstream: 传输截断（%d/%d）: %w", n, crEnd-crStart+1, driver.ErrUpstream)
+		// 响应体长度必须严格等于 Content-Range 声明的区间长度：少于 = 传输截断，
+		// 多于 = 未经 Content-Range 覆盖的额外字节。两者都按上游传输错误处理
+		// （不得计入成功数据响应、不得发布缓冲区）；是否换签名由 fetchRange 决定。
+		if claim := crEnd - crStart + 1; int64(n) != claim {
+			return 0, fmt.Errorf("vault upstream: 响应体长度与 Content-Range 不符（%d/%d）: %w", n, claim, driver.ErrUpstream)
 		}
 		// U2：无论顺序/随机都写入缓冲（随机读替换旧缓冲，后续顺序读自然延续）；
 		// 同一次持锁中记录完整性状态（总长/强 ETag/响应计数）。

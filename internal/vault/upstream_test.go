@@ -81,6 +81,8 @@ type rangeCDN struct {
 	mismatchNext    atomic.Bool  // 下一次请求 Content-Range 错位一次后恢复
 	truncateNext    atomic.Bool  // 下一次 206 响应短 body（Content-Range 声称未到文件尾）一次
 	truncateAlways  atomic.Bool  // 每次 206 响应都短 body（持久传输截断）
+	extraByteAlways atomic.Bool  // 每次 206 在 Content-Range 声明之外多发 1 字节
+	expandEnd       atomic.Int64 // >0：206 的 Content-Range 结束位置向后扩该字节数（body 同步扩）
 	unknownTotal    atomic.Bool  // Content-Range 返回 bytes a-b/*（总额未知，P7）
 	shortWindow     atomic.Bool  // 每次 206 只返回 ≤128 KiB 的合法短窗口（P9）
 	etagVal         atomic.Value // string：206 响应 ETag（未设置/空 = 不发）
@@ -127,6 +129,12 @@ func (c *rangeCDN) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if c.shortWindow.Load() && end-start+1 > 128<<10 {
 		end = start + (128 << 10) - 1
 	}
+	if inc := c.expandEnd.Load(); inc > 0 {
+		end += inc
+		if end >= int64(len(c.data)) {
+			end = int64(len(c.data)) - 1
+		}
+	}
 	total := int64(len(c.data))
 	if reqNo > 1 {
 		if v := c.totalAfterFirst.Load(); v != nil {
@@ -159,6 +167,9 @@ func (c *rangeCDN) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Write(c.data[start : end+1])
+	if c.extraByteAlways.Load() {
+		w.Write([]byte{0xEE}) // 声明区间之外多发 1 字节（审核 P1 边界）
+	}
 }
 
 // newTestUpstream 构造连到 httptest CDN 的上游（驱动 Link 返回该服务器 URL）
@@ -796,6 +807,94 @@ func TestUpstreamIntegritySnapshot(t *testing.T) {
 		s = u.Integrity()
 		if !s.TotalKnown || s.Total != 1000 || s.DataResps != 1 || s.Conflict || !s.VersionOK {
 			t.Fatalf("416 后快照不符: %+v", s)
+		}
+	})
+}
+
+// TestUpstreamStrict206BodyLength 审核 P1：206 响应体长度必须严格等于 Content-Range 声明；
+// Content-Range 结束位置不得超过本次请求范围；不合格响应按上游错误处理，
+// 不得计入成功数据响应、不得把未覆盖字节发布给调用方。
+func TestUpstreamStrict206BodyLength(t *testing.T) {
+	t.Run("extra_body_byte_rejected", func(t *testing.T) {
+		data := make([]byte, 5<<20)
+		u, cdn, _ := newTestUpstream(t, data, "")
+		defer u.Close()
+		cdn.extraByteAlways.Store(true) // 每次 206 在声明区间外多发 1 字节
+
+		p := make([]byte, 100)
+		before := cdn.requests.Load()
+		n, err := u.ReadAt(p, 0)
+		if !errors.Is(err, driver.ErrUpstream) {
+			t.Fatalf("响应体多于 Content-Range 应报上游错误，got n=%d err=%v", n, err)
+		}
+		if n != 0 {
+			t.Fatalf("不合格响应不得返回任何字节，got n=%d", n)
+		}
+		if cdn.requests.Load()-before < 2 {
+			t.Errorf("应换签名重试一次，实际请求数 %d", cdn.requests.Load()-before)
+		}
+		s := u.Integrity()
+		if s.DataResps != 0 || s.TotalKnown || s.Conflict {
+			t.Fatalf("不合格 206 不得计入数据响应/记录总长: %+v", s)
+		}
+	})
+
+	t.Run("content_range_end_beyond_request_rejected", func(t *testing.T) {
+		data := make([]byte, 10<<20)
+		u, cdn, _ := newTestUpstream(t, data, "")
+		defer u.Close()
+		// 先做一次顺序读建立 4 MiB 缓冲（首个成功数据响应）
+		seed := make([]byte, 1)
+		if _, err := u.ReadAt(seed, 0); err != nil {
+			t.Fatal(err)
+		}
+		before := u.Integrity()
+		if before.DataResps != 1 || !before.TotalKnown {
+			t.Fatalf("前置读取快照不符: %+v", before)
+		}
+		// 9 MiB 处随机读仅请求 100 字节；让 CDN 把 Content-Range 结束位置多扩 100 字节
+		cdn.expandEnd.Store(100)
+		p := make([]byte, 100)
+		for i := range p {
+			p[i] = 0xAA
+		}
+		n, err := u.ReadAt(p, 9<<20)
+		if !errors.Is(err, driver.ErrUpstream) {
+			t.Fatalf("Content-Range 超出请求范围应报上游错误，got n=%d err=%v", n, err)
+		}
+		if n != 0 {
+			t.Fatalf("越界声明响应不得返回字节，got n=%d", n)
+		}
+		for i := range p {
+			if p[i] != 0xAA {
+				t.Fatalf("越界声明响应不得把数据复制给调用方（p[%d]=%#x）", i, p[i])
+			}
+		}
+		after := u.Integrity()
+		if after.DataResps != before.DataResps || after.Conflict {
+			t.Fatalf("超出请求范围的 206 不得计入数据响应/触发冲突: before=%+v after=%+v", before, after)
+		}
+	})
+
+	t.Run("legal_short_window_still_works", func(t *testing.T) {
+		data := make([]byte, 300<<10)
+		for i := range data {
+			data[i] = byte(i % 29)
+		}
+		u, cdn, _ := newTestUpstream(t, data, "")
+		defer u.Close()
+		cdn.shortWindow.Store(true) // 合法短窗口：声明长度与实际 body 完全一致
+		p := make([]byte, len(data))
+		n, err := u.ReadAt(p, 0)
+		if err != nil && err != io.EOF {
+			t.Fatalf("合法短窗口应可续读: %v", err)
+		}
+		if n != len(data) || !bytes.Equal(p, data) {
+			t.Fatalf("短窗口续读内容不符: n=%d", n)
+		}
+		// 无 ETag 的多响应按方案为“版本无法确认”，但读取成功、无冲突、总长已知
+		if s := u.Integrity(); s.DataResps < 2 || s.Conflict || !s.TotalKnown || s.Total != int64(len(data)) {
+			t.Fatalf("合法短窗口快照不符: %+v", s)
 		}
 	})
 }
